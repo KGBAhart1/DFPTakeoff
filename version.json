@@ -1,5 +1,5 @@
 {
-  "version": "1.7.4",
-  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.4/DFP_TakeoffPro_Setup_1.7.4.exe",
-  "notes": "Takeoff: rotate a print 90 degrees at a time (buttons next to Fit, or Ctrl+R / Ctrl+Shift+R); saved per page, counts stay on their devices. One-Line Diagram: add more fire alarm panels, dry N.O./N.C. contacts with labels, and draw your own lines (snap to contacts, lines and box edges); all save and print on the PDF."
+  "version": "1.7.5",
+  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.5/DFP_TakeoffPro_Setup_1.7.5.exe",
+  "notes": "One-Line Diagram: wires now move with a dry contact when you drag or rotate it, and straight wires stay straight. New + Note lets you place notes anywhere on the sheet (size, bold, box) and they print on the PDF."
 }
