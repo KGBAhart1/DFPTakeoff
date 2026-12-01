@@ -1,5 +1,5 @@
 {
-  "version": "1.7.5",
-  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.5/DFP_TakeoffPro_Setup_1.7.5.exe",
-  "notes": "One-Line Diagram: wires now move with a dry contact when you drag or rotate it, and straight wires stay straight. New + Note lets you place notes anywhere on the sheet (size, bold, box) and they print on the PDF."
+  "version": "1.7.6",
+  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.6/DFP_TakeoffPro_Setup_1.7.6.exe",
+  "notes": "One-Line Diagram: screw terminals. End a wire on a screw terminal (right-click the line, or + Screw Terminal), label it (e.g. 1, TB1-3, ALM+), and terminals snap into line with each other. Wires follow when you move them; terminals print on the PDF."
 }
