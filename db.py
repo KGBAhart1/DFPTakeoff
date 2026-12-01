@@ -112,6 +112,17 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS page_rotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL,
+                pdf_path TEXT NOT NULL,
+                page_index INTEGER DEFAULT 0,
+                rotation INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(project_id, pdf_path, page_index) ON CONFLICT REPLACE,
+                FOREIGN KEY (project_id) REFERENCES projects(id)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS labour_units (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -813,6 +824,28 @@ def set_page_scale(project_id, pdf_path, page_index, points_per_meter):
         conn.commit()
 
 
+def get_page_rotation(project_id, pdf_path, page_index):
+    """View rotation (0/90/180/270, clockwise) for this page — display only;
+    marks are stored in the page's own coordinates and don't move."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT rotation FROM page_rotations WHERE project_id=? AND pdf_path=? AND page_index=?",
+            (project_id, pdf_path, page_index)).fetchone()
+        return (row["rotation"] or 0) if row else 0
+
+
+def set_page_rotation(project_id, pdf_path, page_index, rotation):
+    with get_conn() as conn:
+        if rotation % 360:
+            conn.execute(
+                "INSERT OR REPLACE INTO page_rotations (project_id, pdf_path, page_index, rotation) "
+                "VALUES (?,?,?,?)", (project_id, pdf_path, page_index, rotation % 360))
+        else:
+            conn.execute("DELETE FROM page_rotations WHERE project_id=? AND pdf_path=? AND page_index=?",
+                         (project_id, pdf_path, page_index))
+        conn.commit()
+
+
 def get_page_label(project_id, pdf_path, page_index):
     """Return the custom label for this page, or None if not set."""
     with get_conn() as conn:
@@ -859,7 +892,7 @@ def rewrite_page_data(project_id, pdf_path, kept_old_indices):
     """
     old_to_new = {old: new for new, old in enumerate(kept_old_indices)}
     tables = ["marks", "page_scales", "linear_runs", "page_labels",
-              "field_notes", "field_lines"]
+              "field_notes", "field_lines", "page_rotations"]
     with get_conn() as conn:
         placeholders = ",".join("?" * len(kept_old_indices))
         for t in tables:

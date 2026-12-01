@@ -1,5 +1,5 @@
 {
-  "version": "1.7.3",
-  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.3/DFP_TakeoffPro_Setup_1.7.3.exe",
-  "notes": "Paint Booth Designer: the Draw Pipe instruction bar is now a single slim line instead of filling half the window."
+  "version": "1.7.4",
+  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.4/DFP_TakeoffPro_Setup_1.7.4.exe",
+  "notes": "Takeoff: rotate a print 90 degrees at a time (buttons next to Fit, or Ctrl+R / Ctrl+Shift+R); saved per page, counts stay on their devices. One-Line Diagram: add more fire alarm panels, dry N.O./N.C. contacts with labels, and draw your own lines (snap to contacts, lines and box edges); all save and print on the PDF."
 }

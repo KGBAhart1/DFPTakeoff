@@ -2,6 +2,7 @@
 DFP TakeoffPro - Defense Fire Protection
 """
 import sys, os, csv, shutil
+from contextlib import contextmanager
 import fitz
 from version import APP_NAME, APP_VERSION
 
@@ -14,7 +15,7 @@ from PyQt5.QtWidgets import (
     QFrame, QProgressDialog, QShortcut, QSizePolicy, QCheckBox, QGroupBox, QLayout,
     QToolButton, QColorDialog, QTreeWidget, QTreeWidgetItem,
 )
-from PyQt5.QtGui  import QPixmap, QImage, QPainter, QPen, QColor, QFont, QKeySequence, QPolygonF
+from PyQt5.QtGui  import QPixmap, QImage, QPainter, QPen, QColor, QFont, QKeySequence, QPolygonF, QTransform
 from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QSize, QThread, pyqtSignal, QTimer
 
 import db, excel_export, estimator
@@ -177,6 +178,9 @@ class PdfCanvas(QLabel):
         self._page_index = 0
         self._pdf_path = ""
         self._zoom = 1.5
+        self._rotation = 0          # view rotation of the current page (0/90/180/270)
+        self._view_xf = QTransform()
+        self._view_inv = QTransform()
         self._base_pixmap = None
         self._counting_mode = False
         self._pan_start = None
@@ -230,17 +234,29 @@ class PdfCanvas(QLabel):
 
     #  Public API
 
+    # Set by MainWindow: (pdf_path, page_index) -> saved view rotation
+    rotation_lookup = None
+
+    def _lookup_rotation(self):
+        try:
+            self._rotation = (self.rotation_lookup(self._pdf_path, self._page_index)
+                              if self.rotation_lookup else 0) or 0
+        except Exception:
+            self._rotation = 0
+
     def load_page(self, doc, page_index, pdf_path=""):
         self._doc = doc
         self._page_index = page_index
         self._pdf_path = pdf_path
         self._highlight_rect = None
+        self._lookup_rotation()
         self._render()
 
     def set_page(self, page_index):
         if self._doc and 0 <= page_index < len(self._doc):
             self._page_index = page_index
             self._highlight_rect = None
+            self._lookup_rotation()
             self._render()
 
     def set_zoom(self, zoom):
@@ -524,8 +540,15 @@ class PdfCanvas(QLabel):
         if not self._doc:
             return
         page = self._doc[self._page_index]
-        mat  = fitz.Matrix(self._zoom, self._zoom)
+        mat  = fitz.Matrix(self._zoom, self._zoom).prerotate(self._rotation)
         pix  = page.get_pixmap(matrix=mat, alpha=False)
+        # Overlay code draws in un-rotated "page × zoom" coordinates; this maps
+        # those onto the rotated pixmap (rotation + shift back to the origin).
+        bbox = page.rect * mat
+        z = self._zoom
+        self._view_xf = QTransform(mat.a / z, mat.b / z, mat.c / z, mat.d / z,
+                                   mat.e - bbox.x0, mat.f - bbox.y0)
+        self._view_inv = self._view_xf.inverted()[0]
         img  = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
         self._base_pixmap = QPixmap.fromImage(img)
         self._paint_overlay()
@@ -536,6 +559,7 @@ class PdfCanvas(QLabel):
         pm = self._base_pixmap.copy()
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.setTransform(self._view_xf)
 
         if self._highlight_rect:
             r = self._highlight_rect
@@ -596,7 +620,8 @@ class PdfCanvas(QLabel):
             painter.drawEllipse(cx-R, cy-R, R*2, R*2)
             if m["label"]:
                 painter.setPen(QPen(QColor("#ffffff")))
-                painter.drawText(cx-R, cy-R, R*2, R*2, Qt.AlignCenter, m["label"])
+                with self._upright(painter, cx-R, cy-R, R*2, R*2):
+                    painter.drawText(cx-R, cy-R, R*2, R*2, Qt.AlignCenter, m["label"])
             candela = m.get("candela", 0) if has_candela(m["entity_type"], m["entity_id"]) else 0
             if candela:
                 cd_font = QFont("Arial", max(6, R - 5), QFont.Bold)
@@ -606,11 +631,12 @@ class PdfCanvas(QLabel):
                 tw = fm.horizontalAdvance(cd_text) + 4
                 th = fm.height()
                 tx, ty = cx + R + 2, cy - th // 2
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QColor(0, 0, 0, 160))
-                painter.drawRect(tx, ty, tw, th)
-                painter.setPen(QPen(QColor("#ffff00")))
-                painter.drawText(tx, ty, tw, th, Qt.AlignCenter, cd_text)
+                with self._upright(painter, tx, ty, tw, th):
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor(0, 0, 0, 160))
+                    painter.drawRect(tx, ty, tw, th)
+                    painter.setPen(QPen(QColor("#ffff00")))
+                    painter.drawText(tx, ty, tw, th, Qt.AlignCenter, cd_text)
                 painter.setFont(font)
 
         # ── Count trace: ring + number each mark of the traced device ─────────
@@ -631,10 +657,11 @@ class PdfCanvas(QLabel):
                 txt = str(n)
                 tw = fm.horizontalAdvance(txt) + 6; th = fm.height()
                 tx, ty = cx - R - 7 - tw, cy - R - 7 - th + 4
-                painter.setPen(Qt.NoPen); painter.setBrush(QColor("#00a0d0"))
-                painter.drawRoundedRect(tx, ty, tw, th, 3, 3)
-                painter.setPen(QPen(QColor("#ffffff")))
-                painter.drawText(tx, ty, tw, th, Qt.AlignCenter, txt)
+                with self._upright(painter, tx, ty, tw, th):
+                    painter.setPen(Qt.NoPen); painter.setBrush(QColor("#00a0d0"))
+                    painter.drawRoundedRect(tx, ty, tw, th, 3, 3)
+                    painter.setPen(QPen(QColor("#ffffff")))
+                    painter.drawText(tx, ty, tw, th, Qt.AlignCenter, txt)
             painter.setFont(font)
 
         # ── Completed linear runs ─────────────────────────────────────────────
@@ -676,9 +703,10 @@ class PdfCanvas(QLabel):
             fm = painter.fontMetrics()
             lw = fm.horizontalAdvance(lbl) + 6
             lh = fm.height() + 2
-            painter.drawRect(mx - lw // 2, my - lh, lw, lh)
-            painter.setPen(QPen(QColor("#ffffff")))
-            painter.drawText(mx - lw // 2, my - lh, lw, lh, Qt.AlignCenter, lbl)
+            with self._upright(painter, mx - lw // 2, my - lh, lw, lh):
+                painter.drawRect(mx - lw // 2, my - lh, lw, lh)
+                painter.setPen(QPen(QColor("#ffffff")))
+                painter.drawText(mx - lw // 2, my - lh, lw, lh, Qt.AlignCenter, lbl)
 
         # ── In-progress linear run preview ────────────────────────────────────
         if self._linear_mode and self._linear_points:
@@ -717,9 +745,10 @@ class PdfCanvas(QLabel):
                 fm = painter.fontMetrics()
                 lw = fm.horizontalAdvance(lbl) + 6
                 lh = fm.height() + 2
-                painter.drawRect(lx, ly - lh, lw, lh)
-                painter.setPen(QPen(QColor("#ffff00")))
-                painter.drawText(lx, ly - lh, lw, lh, Qt.AlignCenter, lbl)
+                with self._upright(painter, lx, ly - lh, lw, lh):
+                    painter.drawRect(lx, ly - lh, lw, lh)
+                    painter.setPen(QPen(QColor("#ffff00")))
+                    painter.drawText(lx, ly - lh, lw, lh, Qt.AlignCenter, lbl)
 
         # ── Completed scratch measurements (ruler/area tool) ──────────────────
         MEASURE_COLOR = "#17a2b8"   # teal — visually distinct from takeoff-run orange
@@ -752,9 +781,10 @@ class PdfCanvas(QLabel):
             painter.setBrush(QColor(0, 0, 0, 150))
             fm = painter.fontMetrics()
             lw = fm.horizontalAdvance(lbl) + 6; lh = fm.height() + 2
-            painter.drawRect(int(cx-lw/2), int(cy-lh/2), lw, lh)
-            painter.setPen(QPen(col))
-            painter.drawText(int(cx-lw/2), int(cy-lh/2), lw, lh, Qt.AlignCenter, lbl)
+            with self._upright(painter, int(cx-lw/2), int(cy-lh/2), lw, lh):
+                painter.drawRect(int(cx-lw/2), int(cy-lh/2), lw, lh)
+                painter.setPen(QPen(col))
+                painter.drawText(int(cx-lw/2), int(cy-lh/2), lw, lh, Qt.AlignCenter, lbl)
 
         # ── In-progress measurement preview ───────────────────────────────────
         if self._measure_mode and self._measure_points:
@@ -807,9 +837,10 @@ class PdfCanvas(QLabel):
                     painter.setBrush(QColor(0, 0, 0, 160))
                     fm = painter.fontMetrics()
                     lw = fm.horizontalAdvance(lbl) + 6; lh = fm.height() + 2
-                    painter.drawRect(lx, ly - lh, lw, lh)
-                    painter.setPen(QPen(QColor("#ffff00")))
-                    painter.drawText(lx, ly - lh, lw, lh, Qt.AlignCenter, lbl)
+                    with self._upright(painter, lx, ly - lh, lw, lh):
+                        painter.drawRect(lx, ly - lh, lw, lh)
+                        painter.setPen(QPen(QColor("#ffff00")))
+                        painter.drawText(lx, ly - lh, lw, lh, Qt.AlignCenter, lbl)
 
         # ── Field Notes markup layer (independent of counts) ───────────────────
         if self._field_notes_visible:
@@ -880,11 +911,12 @@ class PdfCanvas(QLabel):
                 tw = fm.horizontalAdvance(n["text"]) + pad * 2
                 th = fm.height() + pad * 2
                 ex, ey = cx - tw // 2, cy - th // 2
-                painter.setPen(QPen(note_color, 2))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawEllipse(ex, ey, tw, th)
-                painter.setPen(QPen(note_color))
-                painter.drawText(ex, ey, tw, th, Qt.AlignCenter, n["text"])
+                with self._upright(painter, ex, ey, tw, th):
+                    painter.setPen(QPen(note_color, 2))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawEllipse(ex, ey, tw, th)
+                    painter.setPen(QPen(note_color))
+                    painter.drawText(ex, ey, tw, th, Qt.AlignCenter, n["text"])
 
         # ── In-progress snip selection rectangle ────────────────────────────────
         if self._snip_mode and self._snip_start is not None and self._snip_preview is not None:
@@ -900,8 +932,35 @@ class PdfCanvas(QLabel):
         self.setPixmap(pm)
         self.resize(pm.size())
 
+    def _unrotate(self, pt):
+        """Screen (widget) position -> un-rotated 'page × zoom' position."""
+        return self._view_inv.map(QPointF(pt))
+
     def _canvas_to_page(self, pt):
-        return QPointF(pt.x() / self._zoom, pt.y() / self._zoom)
+        p = self._unrotate(pt)
+        return QPointF(p.x() / self._zoom, p.y() / self._zoom)
+
+    @contextmanager
+    def _upright(self, painter, x, y, w, h):
+        """Draw a label box (x, y, w, h) upright on screen even when the page
+        is rotated: it stays anchored to the same spot on the drawing."""
+        if not self._rotation:
+            yield; return
+        c = QPointF(x + w / 2, y + h / 2)
+        s = self._view_xf.map(c)
+        painter.save()
+        painter.setTransform(QTransform.fromTranslate(s.x() - c.x(), s.y() - c.y()))
+        try:
+            yield
+        finally:
+            painter.restore()
+
+    def set_rotation(self, degrees):
+        self._rotation = int(degrees) % 360
+        self._render()
+
+    def rotation(self):
+        return self._rotation
 
     def _update_cursor(self):
         if self._pan_start is not None:
@@ -993,6 +1052,7 @@ class PdfCanvas(QLabel):
         self.measurement_completed.emit(mode, value)
 
     def _find_nearest_run(self, canvas_pos, threshold=12):
+        canvas_pos = self._unrotate(canvas_pos)
         import math as _math
         runs = self._page_runs.get((self._pdf_path, self._page_index), [])
         import json as _json
@@ -1021,6 +1081,7 @@ class PdfCanvas(QLabel):
         return best
 
     def _find_nearest_mark(self, canvas_pos, threshold=20):
+        canvas_pos = self._unrotate(canvas_pos)
         marks = self._page_marks.get((self._pdf_path, self._page_index), [])
         best, best_dist = None, threshold
         for m in marks:
@@ -1032,6 +1093,7 @@ class PdfCanvas(QLabel):
         return best
 
     def _find_nearest_field_note(self, canvas_pos, threshold=20):
+        canvas_pos = self._unrotate(canvas_pos)
         notes = self._page_field_notes.get((self._pdf_path, self._page_index), [])
         best, best_dist = None, threshold
         for n in notes:
@@ -1043,6 +1105,7 @@ class PdfCanvas(QLabel):
         return best
 
     def _find_nearest_field_line(self, canvas_pos, threshold=12):
+        canvas_pos = self._unrotate(canvas_pos)
         import math as _math, json as _json
         lines = self._page_field_lines.get((self._pdf_path, self._page_index), [])
         best, best_dist = None, threshold
@@ -3307,6 +3370,7 @@ class MainWindow(QMainWindow):
         # "runs": [row…], "what": str}. Rows are DB-row dicts so they can be
         # re-inserted exactly (page, position, section, candela).
         self._undo_stack, self._redo_stack = [], []
+        self._loose_rotations = {}   # rotations for a PDF opened without a project
         # Fresh install / laptop reset → bring back devices, cut sheets and jobs
         # from the OneDrive library vault before the empty DB gets initialised.
         restore_msg = library_vault.restore_on_startup(db.DB_PATH)
@@ -3320,6 +3384,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Z"), self, self._undo)
         QShortcut(QKeySequence("Ctrl+Y"), self, self._redo)
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self._redo)
+        QShortcut(QKeySequence("Ctrl+R"), self, lambda: self._rotate_page(90))
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, lambda: self._rotate_page(-90))
+        self.canvas.rotation_lookup = lambda path, idx: (
+            db.get_page_rotation(self._project_id, path, idx) if self._project_id else self._loose_rotations.get((path, idx), 0))
         self.takeoff_panel.trace_requested.connect(self._on_trace_requested)
         if restore_msg:
             QTimer.singleShot(500, lambda: QMessageBox.information(self, "Library Restored", restore_msg))
@@ -3347,9 +3415,14 @@ class MainWindow(QMainWindow):
         zo=QPushButton(""); zo.setFixedWidth(28); zo.clicked.connect(lambda:self.canvas.set_zoom(self.canvas.get_zoom()/1.2))
         zi=QPushButton("+"); zi.setFixedWidth(28); zi.clicked.connect(lambda:self.canvas.set_zoom(self.canvas.get_zoom()*1.2))
         fit=QPushButton("Fit"); fit.setFixedWidth(36); fit.clicked.connect(self._fit_page)
+        rot_l=QPushButton("⟲"); rot_l.setFixedWidth(28); rot_l.clicked.connect(lambda: self._rotate_page(-90))
+        rot_l.setToolTip("Rotate this print left (Ctrl+Shift+R)")
+        rot_r=QPushButton("⟳"); rot_r.setFixedWidth(28); rot_r.clicked.connect(lambda: self._rotate_page(90))
+        rot_r.setToolTip("Rotate this print right (Ctrl+R)\n"
+                         "Only changes how it's shown — counts, runs and notes stay where they are.")
         for w in (self.prev_btn,self.next_btn,self.page_label): nav.addWidget(w)
         nav.addStretch()
-        for w in (zo,zi,fit): nav.addWidget(w)
+        for w in (zo,zi,fit,rot_l,rot_r): nav.addWidget(w)
         cl.addLayout(nav)
 
         self.count_banner = QLabel("COUNTING MODE    Click to count  |  Ctrl+drag to pan  |  Ctrl+scroll to zoom  |  Ctrl+Z undo  ·  Ctrl+Y redo")
@@ -3876,7 +3949,7 @@ class MainWindow(QMainWindow):
         name = name.strip()
         page = self._doc[self._page_index]
         clip = fitz.Rect(rect.x(), rect.y(), rect.x() + rect.width(), rect.y() + rect.height())
-        pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=clip, alpha=False)
+        pix = page.get_pixmap(matrix=fitz.Matrix(3, 3).prerotate(self.canvas.rotation()), clip=clip, alpha=False)
         png_bytes = pix.tobytes("png")
         snip_id = db.add_snip(self._project_id, name, png_bytes)
         self._open_snip_window(snip_id, name, png_bytes, 80, 80, 320, 240)
@@ -4184,8 +4257,33 @@ class MainWindow(QMainWindow):
     def _fit_page(self):
         if not self._doc: return
         page=self._doc[self._page_index]; rect=page.rect
-        self.canvas.set_zoom(min((self.scroll_area.width()-20)/rect.width,
-                                 (self.scroll_area.height()-20)/rect.height))
+        w, h = rect.width, rect.height
+        if self.canvas.rotation() in (90, 270):
+            w, h = h, w
+        self.canvas.set_zoom(min((self.scroll_area.width()-20)/w,
+                                 (self.scroll_area.height()-20)/h))
+
+    def _rotate_page(self, delta):
+        """Turn the current print 90° for viewing. Saved per page, so it opens
+        the same way next time; marks are stored in page coordinates and
+        stay on their devices."""
+        if not self._doc: return
+        new = (self.canvas.rotation() + delta) % 360
+        if self._project_id and self._pdf_path:
+            db.set_page_rotation(self._project_id, self._pdf_path, self._page_index, new)
+        else:
+            self._loose_rotations[(self._pdf_path, self._page_index)] = new
+        # Keep the same part of the drawing in view
+        sa = self.scroll_area
+        hb, vb = sa.horizontalScrollBar(), sa.verticalScrollBar()
+        centre = self.canvas._canvas_to_page(QPoint(hb.value() + sa.viewport().width() // 2,
+                                                    vb.value() + sa.viewport().height() // 2))
+        self.canvas.set_rotation(new)
+        c = self.canvas._view_xf.map(QPointF(centre.x() * self.canvas.get_zoom(),
+                                             centre.y() * self.canvas.get_zoom()))
+        hb.setValue(int(c.x() - sa.viewport().width() / 2))
+        vb.setValue(int(c.y() - sa.viewport().height() / 2))
+        self.statusBar().showMessage(f"Print rotated to {new}°" if new else "Print back to normal orientation", 3000)
 
     #  Counting 
 

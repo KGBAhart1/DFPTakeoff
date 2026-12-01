@@ -4886,9 +4886,18 @@ class PanelNode(OneLineNodeBase):
         report_a = menu.addAction("Check Loading / Booster Planner…")
         menu.addSeparator()
         hide_a = menu.addAction("Show Panel Box" if self.hidden else "Hide Panel Box")
-        chosen = menu.exec_(event.screenPos())
         sc = self.scene()
+        del_a = None
+        if sc is not None and sc.panel is not self:
+            del_a = menu.addAction("Delete This Panel…")
+        chosen = menu.exec_(event.screenPos())
         if not sc: return
+        if del_a is not None and chosen == del_a:
+            if QMessageBox.question(None, "Delete Panel",
+                    f"Delete '{self.name}' and everything connected under it?",
+                    QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+                sc.remove_node(self)
+            return
         if chosen == add_loop: sc.add_circuit(self, "slc")
         elif chosen == add_nac: sc.add_circuit(self, "nac")
         elif chosen == add_boost: sc.add_booster(self)
@@ -5715,9 +5724,211 @@ class ConnectorItem(QGraphicsPathItem):
             if sc: sc.layout_changed.emit()
 
 
+# ── Free-drawn lines + dry contacts (one-line diagram extras) ─────────────────
+# Not part of the panel/circuit tree: plain drawing elements the user places
+# and wires up by hand (e.g. a relay's N.O./N.C. dry contact feeding elevator
+# recall or fan shutdown). Both render on screen via paint() and in the PDF via
+# the SAME geometry helpers below (ol_contact_segments / ol_contact_text), per
+# this file's rule that canvas and PDF must stay in sync.
+
+OL_SNAP_PX = 10          # free-line end snaps to line ends / contact terminals / box edges
+OL_CONTACT_LEAD = 28     # half-length of a contact symbol, terminal to terminal
+
+
+def ol_contact_segments(kind, vertical):
+    """Symbol strokes in item-local coords, centred on (0,0): two leads, the
+    two contact plates and — for normally-closed — the diagonal bar."""
+    L = OL_CONTACT_LEAD
+    segs = [((-L, 0), (-5, 0)), ((5, 0), (L, 0)),       # leads
+            ((-5, -9), (-5, 9)), ((5, -9), (5, 9))]      # plates
+    if kind == "NC":
+        segs.append(((-11, 11), (11, -11)))
+    if vertical:
+        segs = [((a[1], a[0]), (b[1], b[0])) for a, b in segs]
+    return segs
+
+
+def ol_contact_text(item):
+    """[(local_x, local_y_baseline, text, size, bold)] — label + N.O./N.C. tag.
+    Text always reads horizontally, beside the symbol when it's vertical."""
+    tag = "N.O." if item.kind == "NO" else "N.C."
+    out = []
+    if item.vertical:
+        if item.label:
+            out.append((16, -4, item.label, 8, True))
+        out.append((16, 10, f"DRY {tag}", 7, False))
+    else:
+        if item.label:
+            out.append((-OL_CONTACT_LEAD, -16, item.label, 8, True))
+        out.append((-12, 24, tag, 7, False))
+    return out
+
+
+class OLContactItem(QGraphicsItem):
+    """Dry (voltage-free) relay contact — normally-open or normally-closed —
+    with a free-text label (e.g. "ELEVATOR RECALL", "AHU-1 SHUTDOWN")."""
+    ITEM_TYPE = "ol_contact"
+
+    def __init__(self, kind="NO", label="", vertical=False):
+        super().__init__()
+        self.kind = "NC" if kind == "NC" else "NO"
+        self.label = label
+        self.vertical = vertical
+        self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setFlag(QGraphicsItem.ItemIsMovable)
+        self.setZValue(4)
+
+    def terminals(self):
+        L = OL_CONTACT_LEAD
+        pts = [QPointF(0, -L), QPointF(0, L)] if self.vertical else [QPointF(-L, 0), QPointF(L, 0)]
+        return [self.mapToScene(p) for p in pts]
+
+    def boundingRect(self):
+        if self.vertical:
+            return QRectF(-16, -OL_CONTACT_LEAD - 6, 16 + 12 + 8 * max(8, len(self.label)), 2 * OL_CONTACT_LEAD + 12)
+        w = max(2 * OL_CONTACT_LEAD, 7 * len(self.label))
+        return QRectF(-OL_CONTACT_LEAD - 6, -30, w + 12, 62)
+
+    def shape(self):
+        path = QPainterPath()
+        r = QRectF(-12, -OL_CONTACT_LEAD - 4, 24, 2 * OL_CONTACT_LEAD + 8) if self.vertical else \
+            QRectF(-OL_CONTACT_LEAD - 4, -14, 2 * OL_CONTACT_LEAD + 8, 28)
+        path.addRect(r)
+        return path
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        col = QColor("#ff7002") if self.isSelected() else QColor("#1a1a1a")
+        painter.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap))
+        for a, b in ol_contact_segments(self.kind, self.vertical):
+            painter.drawLine(QPointF(*a), QPointF(*b))
+        painter.setBrush(QBrush(col)); painter.setPen(Qt.NoPen)
+        for p in ((-OL_CONTACT_LEAD, 0), (OL_CONTACT_LEAD, 0)):
+            q = QPointF(p[1], p[0]) if self.vertical else QPointF(*p)
+            painter.drawEllipse(q, 2.2, 2.2)
+        painter.setPen(QColor("#1a1a1a"))
+        for x, y, text, size, bold in ol_contact_text(self):
+            painter.setFont(QFont("Arial", size, QFont.Bold if bold else QFont.Normal))
+            painter.drawText(QPointF(x, y), text)
+
+    def to_dict(self):
+        return {"kind": self.kind, "label": self.label, "vertical": self.vertical,
+                "x": self.pos().x(), "y": self.pos().y()}
+
+    def edit_label(self):
+        text, ok = QInputDialog.getText(None, "Dry Contact Label",
+                                        "What does this contact do? (e.g. ELEVATOR RECALL, AHU-1 SHUTDOWN)",
+                                        text=self.label)
+        if ok:
+            self.prepareGeometryChange(); self.label = text.strip(); self.update()
+            if self.scene(): self.scene().layout_changed.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        self.edit_label()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        edit_a = menu.addAction("Edit Label…")
+        swap_a = menu.addAction("Change to Normally Closed (N.C.)" if self.kind == "NO"
+                                else "Change to Normally Open (N.O.)")
+        rot_a = menu.addAction("Rotate 90°")
+        menu.addSeparator()
+        del_a = menu.addAction("Delete Contact")
+        chosen = menu.exec_(event.screenPos())
+        sc = self.scene()
+        if chosen == edit_a:
+            self.edit_label()
+        elif chosen == swap_a:
+            self.kind = "NC" if self.kind == "NO" else "NO"; self.update()
+        elif chosen == rot_a:
+            self.prepareGeometryChange(); self.vertical = not self.vertical; self.update()
+        elif chosen == del_a and sc:
+            sc.removeItem(self)
+        if sc and chosen is not None:
+            sc.layout_changed.emit()
+
+
+class OLLineItem(QGraphicsItem):
+    """One straight free-drawn line segment. Select it and drag either end
+    to adjust; right-click for solid/dashed or delete."""
+    ITEM_TYPE = "ol_line"
+    END_R = 6
+
+    def __init__(self, p1, p2, dashed=False):
+        super().__init__()
+        self.p1, self.p2 = QPointF(p1), QPointF(p2)   # scene coords (item stays at pos 0,0)
+        self.dashed = dashed
+        self._drag_end = None
+        self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setZValue(3)
+
+    def scene_points(self):
+        return QPointF(self.p1), QPointF(self.p2)
+
+    def boundingRect(self):
+        return QRectF(self.p1, self.p2).normalized().adjusted(-8, -8, 8, 8)
+
+    def shape(self):
+        path = QPainterPath(self.p1); path.lineTo(self.p2)
+        st = QPainterPathStroker(); st.setWidth(10)
+        return st.createStroke(path)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        col = QColor("#ff7002") if self.isSelected() else QColor("#333333")
+        painter.setPen(QPen(col, 1.5, Qt.DashLine if self.dashed else Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(self.p1, self.p2)
+        if self.isSelected():
+            painter.setPen(QPen(col, 1)); painter.setBrush(QBrush(QColor(255, 112, 2, 70)))
+            for p in (self.p1, self.p2):
+                painter.drawEllipse(p, self.END_R, self.END_R)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isSelected():
+            for name, p in (("p1", self.p1), ("p2", self.p2)):
+                d = event.pos() - p
+                if d.x() ** 2 + d.y() ** 2 <= (self.END_R + 3) ** 2:
+                    self._drag_end = name; event.accept(); return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_end:
+            sc = self.scene()
+            pt = sc.snap_line_point(event.scenePos(), exclude=self) if sc else event.scenePos()
+            self.prepareGeometryChange()
+            setattr(self, self._drag_end, pt)
+            self.update(); event.accept(); return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_end:
+            self._drag_end = None
+            if self.scene(): self.scene().layout_changed.emit()
+            event.accept(); return
+        super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        dash_a = menu.addAction("Make Solid" if self.dashed else "Make Dashed")
+        del_a = menu.addAction("Delete Line")
+        chosen = menu.exec_(event.screenPos())
+        sc = self.scene()
+        if chosen == dash_a:
+            self.dashed = not self.dashed; self.update()
+        elif chosen == del_a and sc:
+            sc.removeItem(self)
+        if sc and chosen is not None:
+            sc.layout_changed.emit()
+
+    def to_dict(self):
+        return {"x1": self.p1.x(), "y1": self.p1.y(), "x2": self.p2.x(), "y2": self.p2.y(),
+                "dashed": self.dashed}
+
+
 class OneLineScene(QGraphicsScene):
     layout_changed = pyqtSignal()
     status_changed = pyqtSignal(str)
+    line_mode_changed = pyqtSignal(bool)
 
     def __init__(self):
         super().__init__()
@@ -5731,6 +5942,10 @@ class OneLineScene(QGraphicsScene):
         self.show_loading = True   # toggle: mA/device-count/% text on panel, boosters, circuits
         self.show_grid = False     # on-screen alignment aid only — never drawn into the PDF export
         self.general_notes = []    # free-text notes for this sheet, not tied to any device
+        # Free line-drawing tool state
+        self.line_mode = False
+        self._line_start = None     # QPointF — start of the segment being drawn
+        self._line_preview = None   # QPointF — current mouse position
         self.auto_arrange()
 
     def drawBackground(self, painter, rect):
@@ -5754,10 +5969,186 @@ class OneLineScene(QGraphicsScene):
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
 
     def set_mode_select(self):
-        """No-op — the one-line diagram has no draw/place tool modes, this
-        just gives it the same interface as FloorPlanScene/WiringScene so
-        the shared tab-switch/toolbar plumbing can call it unconditionally."""
+        """Back to plain select/drag — leaves the free line-drawing tool if
+        it's on. Same interface as FloorPlanScene/WiringScene so the shared
+        tab-switch/toolbar plumbing can call it unconditionally."""
+        if self.line_mode:
+            self.set_line_mode(False)
         self.clearSelection()
+
+    # ── Free lines + dry contacts + extra panels ─────────────────────────────
+
+    def free_lines(self):
+        return [i for i in self.items() if isinstance(i, OLLineItem)]
+
+    def contacts(self):
+        return [i for i in self.items() if isinstance(i, OLContactItem)]
+
+    def panels(self):
+        return [n for n in self.all_nodes() if isinstance(n, PanelNode)]
+
+    def add_standalone_panel(self, name=None):
+        """Another fire alarm panel on the same sheet (e.g. a second FACP /
+        remote node / sub-panel) with its own SLC loops, NACs and boosters."""
+        n = len(self.panels()) + 1
+        p = PanelNode(name=name or f"FACP {n}")
+        p.parent_node = None
+        self.standalone.append(p)
+        self.addItem(p)
+        self._place_new_node(p)
+        self.update_connectors()
+        self.layout_changed.emit()
+        return p
+
+    def add_contact(self, kind, pos, label=""):
+        c = OLContactItem(kind, label)
+        c.setPos(pos)
+        self.addItem(c)
+        self.layout_changed.emit()
+        return c
+
+    def add_free_line(self, p1, p2, dashed=False):
+        ln = OLLineItem(p1, p2, dashed)
+        self.addItem(ln)
+        self.layout_changed.emit()
+        return ln
+
+    def set_line_mode(self, on):
+        self.line_mode = bool(on)
+        self._line_start = None
+        self._line_preview = None
+        if on:
+            self.clearSelection()
+        for v in self.views():
+            v.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.RubberBandDrag)
+            v.viewport().setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+        self.status_changed.emit(
+            "  ✏ Draw Lines — click to place points (chains automatically) · right-click or double-click "
+            "= end the line · Ctrl = any angle · ends snap to contacts, other lines and box edges · Esc = done"
+            if on else "")
+        self.line_mode_changed.emit(self.line_mode)
+        self.update()
+
+    def snap_line_point(self, pt, exclude=None):
+        """Lock a line end onto a contact terminal, another line's end, or the
+        edge of a panel/booster box when close; grid when the grid is on."""
+        best, best_d = None, OL_SNAP_PX
+        cands = []
+        for c in self.contacts():
+            cands += c.terminals()
+        for ln in self.free_lines():
+            if ln is not exclude:
+                cands += list(ln.scene_points())
+        for q in cands:
+            d = math.hypot(q.x() - pt.x(), q.y() - pt.y())
+            if d < best_d:
+                best_d, best = d, q
+        if best is not None:
+            return QPointF(best)
+        for n in self.all_nodes():
+            if getattr(n, "hidden", False) or isinstance(n, CircuitNode):
+                continue
+            local = pt - n.pos()
+            if -OL_SNAP_PX <= local.x() <= n._w + OL_SNAP_PX and -OL_SNAP_PX <= local.y() <= n._h + OL_SNAP_PX:
+                b = nearest_border_point(n, local)
+                if math.hypot(b.x() - local.x(), b.y() - local.y()) <= OL_SNAP_PX:
+                    return n.pos() + b
+        if self.show_grid:
+            g = OL_GRID_PX
+            return QPointF(round(pt.x() / g) * g, round(pt.y() / g) * g)
+        return QPointF(pt)
+
+    @staticmethod
+    def _ortho(start, end):
+        dx, dy = abs(end.x() - start.x()), abs(end.y() - start.y())
+        return QPointF(end.x(), start.y()) if dx >= dy else QPointF(start.x(), end.y())
+
+    def _align_edge_start(self, start, end):
+        """A line leaving a panel/booster box edge slides along that edge to
+        line up with where it ends (e.g. a contact terminal a few px off), so
+        it comes out dead straight instead of with a tiny slant."""
+        for n in self.all_nodes():
+            if getattr(n, "hidden", False) or isinstance(n, CircuitNode):
+                continue
+            x0, y0 = n.pos().x(), n.pos().y()
+            x1, y1 = x0 + n._w, y0 + n._h
+            on_side = abs(start.x() - x0) < 0.5 or abs(start.x() - x1) < 0.5
+            on_topb = abs(start.y() - y0) < 0.5 or abs(start.y() - y1) < 0.5
+            if on_side and y0 <= start.y() <= y1 and abs(end.y() - start.y()) <= OL_SNAP_PX                     and y0 <= end.y() <= y1:
+                return QPointF(start.x(), end.y())
+            if on_topb and x0 <= start.x() <= x1 and abs(end.x() - start.x()) <= OL_SNAP_PX                     and x0 <= end.x() <= x1:
+                return QPointF(end.x(), start.y())
+        return start
+
+    def _line_target(self, raw, ctrl):
+        pt = raw
+        if self._line_start is not None and not ctrl:
+            pt = self._ortho(self._line_start, raw)
+        return self.snap_line_point(pt)
+
+    def mousePressEvent(self, event):
+        if self.line_mode:
+            if event.button() == Qt.LeftButton:
+                pt = self._line_target(event.scenePos(), bool(event.modifiers() & Qt.ControlModifier))
+                if self._line_start is None:
+                    self._line_start = pt
+                elif pt != self._line_start:
+                    self.add_free_line(self._align_edge_start(self._line_start, pt), pt)
+                    self._line_start = pt   # chain: next segment starts here
+                self.update()
+            elif event.button() == Qt.RightButton:
+                self._line_start = None; self.update()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.line_mode:
+            self._line_start = None; self.update(); return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.line_mode:
+            self._line_preview = event.scenePos()
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def contextMenuEvent(self, event):
+        if self.line_mode:
+            event.accept(); return     # right-click just ends the line while drawing
+        super().contextMenuEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self.line_mode:
+            if self._line_start is not None:
+                self._line_start = None; self.update()
+            else:
+                self.set_line_mode(False)
+            return
+        if event.key() == Qt.Key_Delete:
+            extras = [i for i in self.selectedItems() if isinstance(i, (OLLineItem, OLContactItem))]
+            if extras:
+                for i in extras:
+                    self.removeItem(i)
+                self.layout_changed.emit()
+                return
+        super().keyPressEvent(event)
+
+    def drawForeground(self, painter, rect):
+        if not self.line_mode or self._line_preview is None:
+            return
+        ctrl = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+        raw = self._line_preview
+        unsnapped = self._ortho(self._line_start, raw) if (self._line_start is not None and not ctrl) else raw
+        target = self.snap_line_point(unsnapped)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self._line_start is not None:
+            painter.setPen(QPen(QColor("#1a5276"), 1.5, Qt.DashLine))
+            painter.drawLine(self._line_start, target)
+            painter.setPen(Qt.NoPen); painter.setBrush(QBrush(QColor("#1a5276")))
+            painter.drawEllipse(self._line_start, 3, 3)
+        if target != unsnapped:
+            painter.setPen(QPen(QColor("#ff7002"), 2)); painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(target, 7, 7)
 
     def all_nodes(self):
         out = []
@@ -5915,6 +6306,8 @@ class OneLineScene(QGraphicsScene):
         self.layout_changed.emit()
 
     def clear_all(self):
+        for it in self.free_lines() + self.contacts():
+            self.removeItem(it)
         for n in list(self.all_nodes()):
             if n is not self.panel:
                 self.removeItem(n)
@@ -5984,17 +6377,21 @@ class OneLineScene(QGraphicsScene):
         return w
 
     def show_loading_report(self):
-        lines = [f"Panel direct NAC load: {self.panel.direct_nac_load_ma():.0f} / "
-                 f"{self.panel.nac_budget_ma:.0f} mA"]
-        overflow = self.panel.direct_nac_load_ma() - self.panel.nac_budget_ma
-        if overflow > 0:
-            lines.append(f"\n⚠ Panel NAC budget exceeded by {overflow:.0f} mA.")
-            lines.append("Boosters needed at common capacities:")
-            for cap in BOOSTER_CAPACITY_PRESETS_MA:
-                need = math.ceil(overflow/cap)
-                lines.append(f"   • {cap} mA booster(s): {need} needed")
-        else:
-            lines.append("Panel NAC budget OK.")
+        lines = []
+        for pnl in self.panels():
+            if lines:
+                lines.append("")
+            lines.append(f"{pnl.name} direct NAC load: {pnl.direct_nac_load_ma():.0f} / "
+                         f"{pnl.nac_budget_ma:.0f} mA")
+            overflow = pnl.direct_nac_load_ma() - pnl.nac_budget_ma
+            if overflow > 0:
+                lines.append(f"⚠ {pnl.name} NAC budget exceeded by {overflow:.0f} mA.")
+                lines.append("Boosters needed at common capacities:")
+                for cap in BOOSTER_CAPACITY_PRESETS_MA:
+                    need = math.ceil(overflow/cap)
+                    lines.append(f"   • {cap} mA booster(s): {need} needed")
+            else:
+                lines.append(f"{pnl.name} NAC budget OK.")
         over_circuits = [n for n in self.all_nodes() if isinstance(n, CircuitNode) and n.utilization_pct() > 100]
         if over_circuits:
             lines.append("\n⚠ Circuits individually over capacity:")
@@ -6043,7 +6440,9 @@ class OneLineScene(QGraphicsScene):
                 "standalone": [node_dict(s) for s in self.standalone],
                 "monitoring_info": self.monitoring_info,
                 "show_loading": self.show_loading,
-                "general_notes": self.general_notes}
+                "general_notes": self.general_notes,
+                "free_lines": [ln.to_dict() for ln in self.free_lines()],
+                "contacts": [c.to_dict() for c in self.contacts()]}
 
     def _apply_geom(self, node, cd):
         if "x" in cd and "y" in cd:
@@ -6098,6 +6497,9 @@ class OneLineScene(QGraphicsScene):
                 node = BoosterNode(cd.get("name","Booster"), cd.get("capacity_ma",3000.0),
                                     cd.get("tap_index"))
                 node.hidden = cd.get("hidden", False)
+            elif t == "panel":     # an additional fire alarm panel (standalone root)
+                node = PanelNode(cd.get("name", "FACP"), cd.get("nac_budget_ma", 3000.0))
+                node.hidden = cd.get("hidden", False)
             else:
                 return None
             node.conn_start_offset = _unpt(cd.get("conn_start_offset"))
@@ -6118,6 +6520,14 @@ class OneLineScene(QGraphicsScene):
             node = build(None, cd)
             if node is not None:
                 self.standalone.append(node)
+
+        for ld in d.get("free_lines", []) if not is_legacy_flat_format else []:
+            self.addItem(OLLineItem(QPointF(ld["x1"], ld["y1"]), QPointF(ld["x2"], ld["y2"]),
+                                    ld.get("dashed", False)))
+        for cd in d.get("contacts", []) if not is_legacy_flat_format else []:
+            c = OLContactItem(cd.get("kind", "NO"), cd.get("label", ""), cd.get("vertical", False))
+            c.setPos(cd.get("x", 0.0), cd.get("y", 0.0))
+            self.addItem(c)
 
         if is_legacy_flat_format:
             self.auto_arrange()
@@ -6779,6 +7189,14 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
     _walk_bounds(scene.panel)
     for s in scene.standalone:
         _walk_bounds(s)
+    free_lines = scene.free_lines() if hasattr(scene, "free_lines") else []
+    contacts = scene.contacts() if hasattr(scene, "contacts") else []
+    for ln in free_lines:
+        for q in ln.scene_points():
+            xs.append(q.x()); ys.append(q.y())
+    for c in contacts:
+        r = c.mapRectToScene(c.boundingRect())
+        xs += [r.left(), r.right()]; ys += [r.top(), r.bottom()]
 
     min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
     content_w, content_h = max(1.0, max_x-min_x), max(1.0, max_y-min_y)
@@ -6947,6 +7365,19 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
                         lp3 = L(QPointF(lx+10, tp.y()-6)); lp4 = L(QPointF(lx+10, tp.y()+6))
                     shape.draw_line(lp1, lp2); shape.finish(color=(0.3,0.3,0.3), width=1.0)
                     shape.draw_line(lp3, lp4); shape.finish(color=(0.3,0.3,0.3), width=1.0)
+    # Free-drawn lines and dry contacts (same geometry helpers as paint()).
+    for ln in free_lines:
+        a, b = ln.scene_points()
+        shape.draw_line(tx(a.x(), a.y()), tx(b.x(), b.y()))
+        shape.finish(color=(0.2,0.2,0.2), width=1.1, dashes="[4 3] 0" if ln.dashed else None)
+    for c in contacts:
+        ox, oy = c.pos().x(), c.pos().y()
+        for (ax, ay), (bx, by) in ol_contact_segments(c.kind, c.vertical):
+            shape.draw_line(tx(ox+ax, oy+ay), tx(ox+bx, oy+by))
+            shape.finish(color=(0.1,0.1,0.1), width=1.2)
+        for t in c.terminals():
+            shape.draw_circle(tx(t.x(), t.y()), 1.6*scale)
+            shape.finish(color=(0.1,0.1,0.1), fill=(0.1,0.1,0.1), width=0.5)
     shape.commit()
 
     # Pass 2: text, now safely on top of the committed boxes/lines.
@@ -7042,6 +7473,13 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
         elif isinstance(child_n, CircuitNode) and child_n.circuit_class == "A":
             page.insert_text(fitz.Point(start_pt.x+3, start_pt.y-3), "OUT",
                               fontsize=5.5, fontname="hebo", color=(0.1,0.32,0.46))
+
+    # Dry contact labels + N.O./N.C. tags
+    for c in contacts:
+        ox, oy = c.pos().x(), c.pos().y()
+        for lx, ly, text, size, bold in ol_contact_text(c):
+            page.insert_text(tx(ox+lx, oy+ly), text, fontsize=size*0.8,
+                              fontname="hebo" if bold else "helv", color=(0,0,0))
 
     tb_y = ph_in*72 - title_h_pt
     page.draw_line(fitz.Point(margin_pt, tb_y), fitz.Point(pw_in*72-margin_pt, tb_y), color=(0,0,0), width=1.0)
@@ -7275,6 +7713,17 @@ class DrawingDesigner(QDialog):
             "A NAC circuit with no panel/booster box on this diagram — right-click it to set a\n"
             "free-text source label (e.g. \"Panel — NAC 3\") instead of drawing a connector line.")
         self._add_standalone_btn.triggered.connect(lambda: self._ol_add_standalone_circuit("nac"))
+        self._ol_menu.addAction("+ Fire Alarm Panel").triggered.connect(self._ol_add_panel)
+        self._ol_menu.addSeparator()
+        self._ol_menu.addAction("+ Dry Contact — Normally Open (N.O.)").triggered.connect(
+            lambda: self._ol_add_contact("NO"))
+        self._ol_menu.addAction("+ Dry Contact — Normally Closed (N.C.)").triggered.connect(
+            lambda: self._ol_add_contact("NC"))
+        self._ol_draw_lines_a = self._ol_menu.addAction("✏ Draw Lines")
+        self._ol_draw_lines_a.setCheckable(True)
+        self._ol_draw_lines_a.setToolTip("Draw your own straight lines: click points, right-click / double-click "
+                                         "to finish a line, Ctrl = any angle, Esc = done.")
+        self._ol_draw_lines_a.toggled.connect(self._ol_toggle_draw_lines)
         self._ol_menu.addSeparator()
         self._loading_btn = self._ol_menu.addAction("⚡ Check Loading")
         self._loading_btn.triggered.connect(self._ol_check_loading)
@@ -7414,6 +7863,8 @@ class DrawingDesigner(QDialog):
         for b in (self._add_loop_btn, self._add_nac_btn, self._add_booster_btn, self._loading_btn):
             b.setEnabled(idx == 2)
         self.palette.clear_all()
+        if idx != 2 and self.oneline_scene.line_mode:
+            self.oneline_scene.set_line_mode(False)
         self._active_scene().set_mode_select()
         if idx == 2:
             self._status.setText("  Right-click the panel/booster to add loops, NAC circuits, or boosters — "
@@ -7616,6 +8067,31 @@ class DrawingDesigner(QDialog):
     def _ol_add_booster(self):
         self.oneline_scene.add_booster(self._ol_target_node())
 
+    def _ol_add_panel(self):
+        p = self.oneline_scene.add_standalone_panel()
+        self.oneline_scene.clearSelection(); p.setSelected(True)
+        self.oneline_canvas.centerOn(p)
+        self._on_status(f"  Added {p.name} — right-click it to add SLC loops, NAC circuits or boosters, "
+                        "or Edit Panel… to rename it.")
+
+    def _ol_add_contact(self, kind):
+        cv = self.oneline_canvas
+        centre = cv.mapToScene(cv.viewport().rect().center())
+        c = self.oneline_scene.add_contact(kind, centre)
+        self.oneline_scene.clearSelection(); c.setSelected(True)
+        c.edit_label()
+        self._on_status("  Dry contact added — drag it into place · right-click to rotate, switch N.O./N.C. "
+                        "or delete · use ✏ Draw Lines to wire it.")
+
+    def _ol_toggle_draw_lines(self, on):
+        if self.oneline_scene.line_mode != on:
+            self.oneline_scene.set_line_mode(on)
+
+    def _ol_on_line_mode_changed(self, on):
+        a = getattr(self, "_ol_draw_lines_a", None)
+        if a is not None and a.isChecked() != on:
+            a.blockSignals(True); a.setChecked(on); a.blockSignals(False)
+
     def _ol_check_loading(self):
         self.oneline_scene.show_loading_report()
 
@@ -7660,6 +8136,7 @@ class DrawingDesigner(QDialog):
         sc = OneLineScene()
         sc.layout_changed.connect(self._on_changed)
         sc.status_changed.connect(self._on_status)
+        sc.line_mode_changed.connect(self._ol_on_line_mode_changed)
         return {"name": name, "scene": sc}
 
     def _ol_refresh_sheet_combo(self):
@@ -7673,6 +8150,8 @@ class DrawingDesigner(QDialog):
     def _ol_switch_sheet(self, idx):
         if idx < 0 or idx >= len(self.oneline_sheets):
             return
+        if self.oneline_scene.line_mode:
+            self.oneline_scene.set_line_mode(False)
         self.oneline_sheet_idx = idx
         self.oneline_scene = self.oneline_sheets[idx]["scene"]
         self.oneline_canvas.setScene(self.oneline_scene)
