@@ -5779,6 +5779,66 @@ class OLContactItem(QGraphicsItem):
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges)   # needed for itemChange (see note 3)
         self.setZValue(4)
         self._old_terms = None
+        self.label_offset = QPointF(0, 0)   # user-dragged shift of the label text
+        self._label_drag = None
+
+    # ── Label text: positions, hit areas, drag ───────────────────────────────
+
+    def base_text_entries(self):
+        return ol_contact_text(self)
+
+    def text_entries(self):
+        """[(x, y_baseline, text, size, bold)] in local coords, label offset applied."""
+        ox, oy = self.label_offset.x(), self.label_offset.y()
+        return [(x + ox, y + oy, t, sz, b) for x, y, t, sz, b in self.base_text_entries()]
+
+    def symbol_rect(self):
+        L = OL_CONTACT_LEAD
+        return QRectF(-12, -L - 4, 24, 2 * L + 8) if self.vertical else QRectF(-L - 4, -14, 2 * L + 8, 28)
+
+    def label_rects(self):
+        from PyQt5.QtGui import QFontMetricsF
+        out = []
+        for x, y, text, size, bold in self.text_entries():
+            fm = QFontMetricsF(QFont("Arial", size, QFont.Bold if bold else QFont.Normal))
+            out.append(QRectF(x - 2, y - fm.ascent() - 1, fm.horizontalAdvance(text) + 4, fm.height() + 2))
+        return out
+
+    def label_hit_rect(self):
+        rs = self.label_rects()
+        if not rs:
+            return None
+        r = rs[0]
+        for q in rs[1:]:
+            r = r.united(q)
+        return r
+
+    def mousePressEvent(self, event):
+        lr = self.label_hit_rect()
+        if event.button() == Qt.LeftButton and lr is not None and lr.contains(event.pos()) \
+                and not self.symbol_rect().contains(event.pos()):
+            if not (event.modifiers() & Qt.ControlModifier) and self.scene():
+                self.scene().clearSelection()
+            self.setSelected(True)
+            self._label_drag = (event.pos(), QPointF(self.label_offset))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._label_drag:
+            start, off0 = self._label_drag
+            self.prepareGeometryChange()
+            self.label_offset = off0 + (event.pos() - start)
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def _label_menu_reset(self, menu):
+        if self.label_offset.x() or self.label_offset.y():
+            return menu.addAction("Reset Label Position")
+        return None
 
     def _attached_ends(self):
         """[(line, "p1"|"p2", terminal_index)] — line ends sitting on a terminal."""
@@ -5831,7 +5891,11 @@ class OLContactItem(QGraphicsItem):
         return super().itemChange(change, value)
 
     def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
+        if self._label_drag:
+            self._label_drag = None
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
         if self.scene():
             self.scene().layout_changed.emit()
 
@@ -5841,17 +5905,25 @@ class OLContactItem(QGraphicsItem):
         return [self.mapToScene(p) for p in pts]
 
     def boundingRect(self):
-        if self.vertical:
-            return QRectF(-16, -OL_CONTACT_LEAD - 6, 16 + 12 + 8 * max(8, len(self.label)), 2 * OL_CONTACT_LEAD + 12)
-        w = max(2 * OL_CONTACT_LEAD, 7 * len(self.label))
-        return QRectF(-OL_CONTACT_LEAD - 6, -30, w + 12, 62)
+        r = self.symbol_rect().adjusted(-4, -4, 4, 4)
+        for q in self.label_rects():
+            r = r.united(q.adjusted(-3, -3, 3, 3))
+        return r
 
     def shape(self):
         path = QPainterPath()
-        r = QRectF(-12, -OL_CONTACT_LEAD - 4, 24, 2 * OL_CONTACT_LEAD + 8) if self.vertical else \
-            QRectF(-OL_CONTACT_LEAD - 4, -14, 2 * OL_CONTACT_LEAD + 8, 28)
-        path.addRect(r)
+        path.addRect(self.symbol_rect())
+        lr = self.label_hit_rect()
+        if lr is not None:
+            path.addRect(lr)
         return path
+
+    def paint_label_hint(self, painter):
+        """Dashed outline around the label while selected — shows it can be dragged on its own."""
+        lr = self.label_hit_rect()
+        if self.isSelected() and lr is not None:
+            painter.setPen(QPen(QColor("#ff7002"), 0.8, Qt.DashLine)); painter.setBrush(Qt.NoBrush)
+            painter.drawRect(lr)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing)
@@ -5864,13 +5936,15 @@ class OLContactItem(QGraphicsItem):
             q = QPointF(p[1], p[0]) if self.vertical else QPointF(*p)
             painter.drawEllipse(q, 2.2, 2.2)
         painter.setPen(QColor("#1a1a1a"))
-        for x, y, text, size, bold in ol_contact_text(self):
+        for x, y, text, size, bold in self.text_entries():
             painter.setFont(QFont("Arial", size, QFont.Bold if bold else QFont.Normal))
             painter.drawText(QPointF(x, y), text)
+        self.paint_label_hint(painter)
 
     def to_dict(self):
         return {"kind": self.kind, "label": self.label, "vertical": self.vertical,
-                "x": self.pos().x(), "y": self.pos().y()}
+                "x": self.pos().x(), "y": self.pos().y(),
+                "label_dx": self.label_offset.x(), "label_dy": self.label_offset.y()}
 
     def edit_label(self):
         text, ok = QInputDialog.getText(None, "Dry Contact Label",
@@ -5889,12 +5963,15 @@ class OLContactItem(QGraphicsItem):
         swap_a = menu.addAction("Change to Normally Closed (N.C.)" if self.kind == "NO"
                                 else "Change to Normally Open (N.O.)")
         rot_a = menu.addAction("Rotate 90°")
+        reset_a = self._label_menu_reset(menu)
         menu.addSeparator()
         del_a = menu.addAction("Delete Contact")
         chosen = menu.exec_(event.screenPos())
         sc = self.scene()
         if chosen == edit_a:
             self.edit_label()
+        elif reset_a is not None and chosen == reset_a:
+            self.prepareGeometryChange(); self.label_offset = QPointF(0, 0); self.update()
         elif chosen == swap_a:
             self.kind = "NC" if self.kind == "NO" else "NO"; self.update()
         elif chosen == rot_a:
@@ -6037,15 +6114,17 @@ class OLTerminalItem(OLContactItem):
     def terminals(self):
         return [self.mapToScene(QPointF(0, 0))]
 
-    def boundingRect(self):
-        w = 7 * len(self.label) + 12
-        return QRectF(-OL_TERM_R - 4 - (w if self.label_left else 0), -OL_TERM_R - 4,
-                      2 * OL_TERM_R + 8 + w, 2 * OL_TERM_R + 8)
+    def base_text_entries(self):
+        if not self.label:
+            return []
+        if self.label_left:
+            from PyQt5.QtGui import QFontMetricsF
+            w = QFontMetricsF(QFont("Arial", 8)).horizontalAdvance(self.label)
+            return [(-OL_TERM_R - 4 - w, 4, self.label, 8, False)]
+        return [(OL_TERM_R + 4, 4, self.label, 8, False)]
 
-    def shape(self):
-        path = QPainterPath()
-        path.addEllipse(QPointF(0, 0), OL_TERM_R + 3, OL_TERM_R + 3)
-        return path
+    def symbol_rect(self):
+        return QRectF(-OL_TERM_R - 3, -OL_TERM_R - 3, 2 * OL_TERM_R + 6, 2 * OL_TERM_R + 6)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing)
@@ -6054,10 +6133,10 @@ class OLTerminalItem(OLContactItem):
         painter.drawEllipse(QPointF(0, 0), OL_TERM_R, OL_TERM_R)
         d = OL_TERM_R * 0.7
         painter.drawLine(QPointF(-d, d), QPointF(d, -d))   # screw slot
-        if self.label:
-            painter.setPen(QColor("#1a1a1a")); painter.setFont(QFont("Arial", 8))
-            x, y = ol_terminal_text_pos(self)
-            painter.drawText(QPointF(x, y), self.label)
+        painter.setPen(QColor("#1a1a1a")); painter.setFont(QFont("Arial", 8))
+        for x, y, text, size, bold in self.text_entries():
+            painter.drawText(QPointF(x, y), text)
+        self.paint_label_hint(painter)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange and self.scene() is not None:
@@ -6077,6 +6156,7 @@ class OLTerminalItem(OLContactItem):
         menu = QMenu()
         edit_a = menu.addAction("Edit Label…")
         side_a = menu.addAction("Label on Right" if self.label_left else "Label on Left")
+        reset_a = self._label_menu_reset(menu)
         menu.addSeparator()
         del_a = menu.addAction("Delete Terminal")
         chosen = menu.exec_(event.screenPos())
@@ -6084,7 +6164,10 @@ class OLTerminalItem(OLContactItem):
         if chosen == edit_a:
             self.edit_label(); return
         if chosen == side_a:
-            self.prepareGeometryChange(); self.label_left = not self.label_left; self.update()
+            self.prepareGeometryChange(); self.label_left = not self.label_left
+            self.label_offset = QPointF(0, 0); self.update()
+        elif reset_a is not None and chosen == reset_a:
+            self.prepareGeometryChange(); self.label_offset = QPointF(0, 0); self.update()
         elif chosen == del_a and sc:
             sc.removeItem(self)
         if sc and chosen is not None:
@@ -6092,7 +6175,8 @@ class OLTerminalItem(OLContactItem):
 
     def to_dict(self):
         return {"label": self.label, "label_left": self.label_left,
-                "x": self.pos().x(), "y": self.pos().y()}
+                "x": self.pos().x(), "y": self.pos().y(),
+                "label_dx": self.label_offset.x(), "label_dy": self.label_offset.y()}
 
 
 class OLLineItem(QGraphicsItem):
@@ -6875,10 +6959,12 @@ class OneLineScene(QGraphicsScene):
                                     ld.get("dashed", False)))
         for cd in d.get("contacts", []) if not is_legacy_flat_format else []:
             c = OLContactItem(cd.get("kind", "NO"), cd.get("label", ""), cd.get("vertical", False))
+            c.label_offset = QPointF(cd.get("label_dx", 0.0), cd.get("label_dy", 0.0))
             c.setPos(cd.get("x", 0.0), cd.get("y", 0.0))
             self.addItem(c)
         for td in d.get("terminals", []) if not is_legacy_flat_format else []:
             t = OLTerminalItem(td.get("label", ""), td.get("label_left", False))
+            t.label_offset = QPointF(td.get("label_dx", 0.0), td.get("label_dy", 0.0))
             t.setPos(td.get("x", 0.0), td.get("y", 0.0))
             self.addItem(t)
         for nd in d.get("notes", []) if not is_legacy_flat_format else []:
@@ -7868,13 +7954,14 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
             lx, ly = ol_terminal_text_pos(t)
             if t.label_left:   # right-align against the circle using the PDF font's own width
                 lx = -OL_TERM_R - 4 - fitz.get_text_length(t.label, fontname="helv", fontsize=6.5)
+            lx += t.label_offset.x(); ly += t.label_offset.y()
             page.insert_text(tx(t.pos().x()+lx, t.pos().y()+ly), t.label, fontsize=6.5,
                               fontname="helv", color=(0,0,0))
 
     # Dry contact labels + N.O./N.C. tags
     for c in contacts:
         ox, oy = c.pos().x(), c.pos().y()
-        for lx, ly, text, size, bold in ol_contact_text(c):
+        for lx, ly, text, size, bold in c.text_entries():
             page.insert_text(tx(ox+lx, oy+ly), text, fontsize=size*0.8,
                               fontname="hebo" if bold else "helv", color=(0,0,0))
 
