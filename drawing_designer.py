@@ -5776,7 +5776,64 @@ class OLContactItem(QGraphicsItem):
         self.vertical = vertical
         self.setFlag(QGraphicsItem.ItemIsSelectable)
         self.setFlag(QGraphicsItem.ItemIsMovable)
+        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges)   # needed for itemChange (see note 3)
         self.setZValue(4)
+        self._old_terms = None
+
+    def _attached_ends(self):
+        """[(line, "p1"|"p2", terminal_index)] — line ends sitting on a terminal."""
+        sc = self.scene()
+        if sc is None:
+            return []
+        out = []
+        terms = self.terminals()
+        for ln in sc.free_lines():
+            for end in ("p1", "p2"):
+                q = getattr(ln, end)
+                for i, t in enumerate(terms):
+                    if abs(q.x() - t.x()) < 0.75 and abs(q.y() - t.y()) < 0.75:
+                        out.append((ln, end, i))
+        return out
+
+    def _carry_lines(self, attached):
+        """Move each attached line end onto its terminal's new position. A
+        straight (horizontal/vertical) wire stays straight: its far corner
+        shifts with it — together with whatever other line is joined at
+        that corner, or sliding along a panel/booster edge — unless that far
+        end is tied to another contact's terminal."""
+        sc = self.scene()
+        terms = self.terminals()
+        for ln, end, i in attached:
+            other_name = "p2" if end == "p1" else "p1"
+            old, other = QPointF(getattr(ln, end)), QPointF(getattr(ln, other_name))
+            new = QPointF(terms[i])
+            ln.prepareGeometryChange()
+            setattr(ln, end, new)
+            if sc is not None:
+                horiz = abs(old.y() - other.y()) < 0.5 and abs(old.x() - other.x()) >= 0.5
+                vert = abs(old.x() - other.x()) < 0.5 and abs(old.y() - other.y()) >= 0.5
+                target = None
+                if horiz and abs(new.y() - old.y()) >= 0.5:
+                    target = QPointF(other.x(), new.y())
+                elif vert and abs(new.x() - old.x()) >= 0.5:
+                    target = QPointF(new.x(), other.y())
+                if target is not None and sc.can_shift_line_end(other, target, exclude_contact=self):
+                    sc.shift_joined_ends(other, target, exclude=ln)
+                    setattr(ln, other_name, target)
+            ln.update()
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange and self.scene() is not None:
+            self._old_attached = self._attached_ends()
+        elif change == QGraphicsItem.ItemPositionHasChanged and getattr(self, "_old_attached", None):
+            self._carry_lines(self._old_attached)
+            self._old_attached = None
+        return super().itemChange(change, value)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self.scene():
+            self.scene().layout_changed.emit()
 
     def terminals(self):
         L = OL_CONTACT_LEAD
@@ -5841,11 +5898,117 @@ class OLContactItem(QGraphicsItem):
         elif chosen == swap_a:
             self.kind = "NC" if self.kind == "NO" else "NO"; self.update()
         elif chosen == rot_a:
+            attached = self._attached_ends()
             self.prepareGeometryChange(); self.vertical = not self.vertical; self.update()
+            self._carry_lines(attached)
         elif chosen == del_a and sc:
             sc.removeItem(self)
         if sc and chosen is not None:
             sc.layout_changed.emit()
+
+
+def ol_note_lines(item):
+    """Text lines of a note (blank lines kept so spacing matches on screen and PDF)."""
+    return (item.text or "").split("\n")
+
+
+class OLNoteItem(QGraphicsItem):
+    """Free text note placed anywhere on the one-line sheet; prints on the PDF.
+    Double-click to edit; right-click for size / bold / box / delete."""
+    ITEM_TYPE = "ol_note"
+    PAD = 5
+
+    def __init__(self, text="", size=9, bold=False, boxed=False):
+        super().__init__()
+        self.text = text
+        self.size = size
+        self.bold = bold
+        self.boxed = boxed
+        self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setFlag(QGraphicsItem.ItemIsMovable)
+        self.setZValue(5)
+
+    def _font(self):
+        return QFont("Arial", int(self.size), QFont.Bold if self.bold else QFont.Normal)
+
+    def line_height(self):
+        return self.size * 1.45
+
+    def text_size(self):
+        from PyQt5.QtGui import QFontMetricsF
+        fm = QFontMetricsF(self._font())
+        lines = ol_note_lines(self)
+        w = max([fm.horizontalAdvance(l) for l in lines] + [20])
+        return w, self.line_height() * len(lines)
+
+    def boundingRect(self):
+        w, h = self.text_size()
+        return QRectF(-self.PAD, -self.PAD, w + 2 * self.PAD, h + 2 * self.PAD)
+
+    def paint(self, painter, option, widget=None):
+        r = self.boundingRect()
+        if self.boxed:
+            painter.setPen(QPen(QColor("#1a1a1a"), 1)); painter.setBrush(QBrush(QColor("white")))
+            painter.drawRect(r)
+        if self.isSelected():
+            painter.setPen(QPen(QColor("#ff7002"), 1, Qt.DashLine)); painter.setBrush(Qt.NoBrush)
+            painter.drawRect(r.adjusted(-2, -2, 2, 2))
+        painter.setPen(QColor("#1a1a1a")); painter.setFont(self._font())
+        lh = self.line_height()
+        for i, line in enumerate(ol_note_lines(self)):
+            painter.drawText(QPointF(0, lh * (i + 1) - lh * 0.3), line)
+
+    def edit_text(self):
+        text, ok = QInputDialog.getMultiLineText(None, "Note", "Note text (Enter for a new line):", self.text)
+        if ok:
+            sc = self.scene()
+            if not text.strip():
+                if sc: sc.removeItem(self); sc.layout_changed.emit()
+                return
+            self.prepareGeometryChange(); self.text = text.rstrip(); self.update()
+            if sc: sc.layout_changed.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        self.edit_text()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self.scene():
+            self.scene().layout_changed.emit()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        edit_a = menu.addAction("Edit Note…")
+        size_m = menu.addMenu("Text Size")
+        size_acts = {}
+        for sz in (7, 8, 9, 10, 12, 14, 18):
+            a = size_m.addAction(f"{sz} pt"); a.setCheckable(True); a.setChecked(sz == self.size)
+            size_acts[a] = sz
+        bold_a = menu.addAction("Bold"); bold_a.setCheckable(True); bold_a.setChecked(self.bold)
+        box_a = menu.addAction("Box Around Note"); box_a.setCheckable(True); box_a.setChecked(self.boxed)
+        menu.addSeparator()
+        del_a = menu.addAction("Delete Note")
+        chosen = menu.exec_(event.screenPos())
+        sc = self.scene()
+        if chosen is None:
+            return
+        self.prepareGeometryChange()
+        if chosen == edit_a:
+            self.edit_text(); return
+        elif chosen in size_acts:
+            self.size = size_acts[chosen]
+        elif chosen == bold_a:
+            self.bold = not self.bold
+        elif chosen == box_a:
+            self.boxed = not self.boxed
+        elif chosen == del_a and sc:
+            sc.removeItem(self); sc.layout_changed.emit(); return
+        self.update()
+        if sc: sc.layout_changed.emit()
+
+    def to_dict(self):
+        return {"text": self.text, "size": self.size, "bold": self.bold, "boxed": self.boxed,
+                "x": self.pos().x(), "y": self.pos().y()}
 
 
 class OLLineItem(QGraphicsItem):
@@ -5983,6 +6146,58 @@ class OneLineScene(QGraphicsScene):
 
     def contacts(self):
         return [i for i in self.items() if isinstance(i, OLContactItem)]
+
+    def notes(self):
+        return [i for i in self.items() if isinstance(i, OLNoteItem)]
+
+    def _node_edge_at(self, pt):
+        """(node, "side"|"topbottom") if pt sits on a panel/booster box edge."""
+        for n in self.all_nodes():
+            if getattr(n, "hidden", False) or isinstance(n, CircuitNode):
+                continue
+            x0, y0 = n.pos().x(), n.pos().y()
+            x1, y1 = x0 + n._w, y0 + n._h
+            if (abs(pt.x() - x0) < 0.5 or abs(pt.x() - x1) < 0.5) and y0 - 0.5 <= pt.y() <= y1 + 0.5:
+                return n, "side"
+            if (abs(pt.y() - y0) < 0.5 or abs(pt.y() - y1) < 0.5) and x0 - 0.5 <= pt.x() <= x1 + 0.5:
+                return n, "topbottom"
+        return None
+
+    def can_shift_line_end(self, pt, target, exclude_contact=None):
+        """May a wire end at `pt` be moved to `target` to keep it straight?
+        Not if it's tied to another contact's terminal; along a box edge only
+        while it stays on that edge."""
+        for c in self.contacts():
+            if c is exclude_contact:
+                continue
+            for t in c.terminals():
+                if abs(t.x() - pt.x()) < 0.75 and abs(t.y() - pt.y()) < 0.75:
+                    return False
+        hit = self._node_edge_at(pt)
+        if hit:
+            n, kind = hit
+            if kind == "side":
+                return abs(target.x() - pt.x()) < 0.5 and n.pos().y() <= target.y() <= n.pos().y() + n._h
+            return abs(target.y() - pt.y()) < 0.5 and n.pos().x() <= target.x() <= n.pos().x() + n._w
+        return True
+
+    def shift_joined_ends(self, pt, target, exclude=None):
+        """Move every other line end joined at `pt` to `target` (keeps the
+        next segment of a routed wire attached as its corner moves)."""
+        for ln in self.free_lines():
+            if ln is exclude:
+                continue
+            for end in ("p1", "p2"):
+                q = getattr(ln, end)
+                if abs(q.x() - pt.x()) < 0.75 and abs(q.y() - pt.y()) < 0.75:
+                    ln.prepareGeometryChange(); setattr(ln, end, QPointF(target)); ln.update()
+
+    def add_note(self, pos, text, size=9, bold=False, boxed=False):
+        n = OLNoteItem(text, size, bold, boxed)
+        n.setPos(pos)
+        self.addItem(n)
+        self.layout_changed.emit()
+        return n
 
     def panels(self):
         return [n for n in self.all_nodes() if isinstance(n, PanelNode)]
@@ -6125,7 +6340,7 @@ class OneLineScene(QGraphicsScene):
                 self.set_line_mode(False)
             return
         if event.key() == Qt.Key_Delete:
-            extras = [i for i in self.selectedItems() if isinstance(i, (OLLineItem, OLContactItem))]
+            extras = [i for i in self.selectedItems() if isinstance(i, (OLLineItem, OLContactItem, OLNoteItem))]
             if extras:
                 for i in extras:
                     self.removeItem(i)
@@ -6306,7 +6521,7 @@ class OneLineScene(QGraphicsScene):
         self.layout_changed.emit()
 
     def clear_all(self):
-        for it in self.free_lines() + self.contacts():
+        for it in self.free_lines() + self.contacts() + self.notes():
             self.removeItem(it)
         for n in list(self.all_nodes()):
             if n is not self.panel:
@@ -6442,7 +6657,8 @@ class OneLineScene(QGraphicsScene):
                 "show_loading": self.show_loading,
                 "general_notes": self.general_notes,
                 "free_lines": [ln.to_dict() for ln in self.free_lines()],
-                "contacts": [c.to_dict() for c in self.contacts()]}
+                "contacts": [c.to_dict() for c in self.contacts()],
+                "notes": [n.to_dict() for n in self.notes()]}
 
     def _apply_geom(self, node, cd):
         if "x" in cd and "y" in cd:
@@ -6528,6 +6744,10 @@ class OneLineScene(QGraphicsScene):
             c = OLContactItem(cd.get("kind", "NO"), cd.get("label", ""), cd.get("vertical", False))
             c.setPos(cd.get("x", 0.0), cd.get("y", 0.0))
             self.addItem(c)
+        for nd in d.get("notes", []) if not is_legacy_flat_format else []:
+            n = OLNoteItem(nd.get("text", ""), nd.get("size", 9), nd.get("bold", False), nd.get("boxed", False))
+            n.setPos(nd.get("x", 0.0), nd.get("y", 0.0))
+            self.addItem(n)
 
         if is_legacy_flat_format:
             self.auto_arrange()
@@ -7194,7 +7414,8 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
     for ln in free_lines:
         for q in ln.scene_points():
             xs.append(q.x()); ys.append(q.y())
-    for c in contacts:
+    notes_free = scene.notes() if hasattr(scene, "notes") else []
+    for c in list(contacts) + list(notes_free):
         r = c.mapRectToScene(c.boundingRect())
         xs += [r.left(), r.right()]; ys += [r.top(), r.bottom()]
 
@@ -7378,6 +7599,17 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
         for t in c.terminals():
             shape.draw_circle(tx(t.x(), t.y()), 1.6*scale)
             shape.finish(color=(0.1,0.1,0.1), fill=(0.1,0.1,0.1), width=0.5)
+    for nt in notes_free:
+        if nt.boxed:
+            # Box sized from the PDF font itself, so it hugs the printed text.
+            fn = "hebo" if nt.bold else "helv"
+            w = max([fitz.get_text_length(l, fontname=fn, fontsize=nt.size) for l in ol_note_lines(nt)] + [20])
+            h = nt.line_height() * len(ol_note_lines(nt))
+            P = OLNoteItem.PAD
+            a = tx(nt.pos().x() - P, nt.pos().y() - P)
+            b = tx(nt.pos().x() + w + P, nt.pos().y() + h + P)
+            shape.draw_rect(fitz.Rect(a.x, a.y, b.x, b.y))
+            shape.finish(color=(0.1,0.1,0.1), fill=(1,1,1), width=0.8)
     shape.commit()
 
     # Pass 2: text, now safely on top of the committed boxes/lines.
@@ -7473,6 +7705,17 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
         elif isinstance(child_n, CircuitNode) and child_n.circuit_class == "A":
             page.insert_text(fitz.Point(start_pt.x+3, start_pt.y-3), "OUT",
                               fontsize=5.5, fontname="hebo", color=(0.1,0.32,0.46))
+
+    # Free notes — scene px are treated as PDF points (diagram drawn at
+    # `scale`), so the font follows the same scale as the boxes around it.
+    for nt in notes_free:
+        lh = nt.line_height()
+        for i, line in enumerate(ol_note_lines(nt)):
+            if not line:
+                continue
+            p = tx(nt.pos().x(), nt.pos().y() + lh*(i+1) - lh*0.3)
+            page.insert_text(p, line, fontsize=nt.size*scale, fontname="hebo" if nt.bold else "helv",
+                              color=(0.1,0.1,0.1))
 
     # Dry contact labels + N.O./N.C. tags
     for c in contacts:
@@ -7719,6 +7962,7 @@ class DrawingDesigner(QDialog):
             lambda: self._ol_add_contact("NO"))
         self._ol_menu.addAction("+ Dry Contact — Normally Closed (N.C.)").triggered.connect(
             lambda: self._ol_add_contact("NC"))
+        self._ol_menu.addAction("+ Note (place anywhere)").triggered.connect(self._ol_add_note)
         self._ol_draw_lines_a = self._ol_menu.addAction("✏ Draw Lines")
         self._ol_draw_lines_a.setCheckable(True)
         self._ol_draw_lines_a.setToolTip("Draw your own straight lines: click points, right-click / double-click "
@@ -8082,6 +8326,17 @@ class DrawingDesigner(QDialog):
         c.edit_label()
         self._on_status("  Dry contact added — drag it into place · right-click to rotate, switch N.O./N.C. "
                         "or delete · use ✏ Draw Lines to wire it.")
+
+    def _ol_add_note(self):
+        text, ok = QInputDialog.getMultiLineText(self, "Add Note", "Note text (Enter for a new line):", "")
+        if not ok or not text.strip():
+            return
+        cv = self.oneline_canvas
+        centre = cv.mapToScene(cv.viewport().rect().center())
+        n = self.oneline_scene.add_note(centre, text.rstrip())
+        self.oneline_scene.clearSelection(); n.setSelected(True)
+        self._on_status("  Note added — drag it anywhere · double-click to edit · right-click for size, bold, "
+                        "box or delete.")
 
     def _ol_toggle_draw_lines(self, on):
         if self.oneline_scene.line_mode != on:
