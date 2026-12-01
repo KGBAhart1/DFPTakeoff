@@ -6011,6 +6011,90 @@ class OLNoteItem(QGraphicsItem):
                 "x": self.pos().x(), "y": self.pos().y()}
 
 
+OL_TERM_R = 5            # screw-terminal circle radius
+OL_TERM_ALIGN_PX = 10    # terminals snap into line with each other within this distance
+
+
+def ol_terminal_text_pos(item):
+    """(local_x, local_y_baseline) for a screw terminal's label."""
+    if item.label_left:
+        w = 6.2 * len(item.label)
+        return (-OL_TERM_R - 4 - w, 4)
+    return (OL_TERM_R + 4, 4)
+
+
+class OLTerminalItem(OLContactItem):
+    """Screw terminal — a wire can end on it. Drag it and it lines up with
+    other terminals (same row/column); wires on it follow like a contact's."""
+    ITEM_TYPE = "ol_terminal"
+
+    def __init__(self, label="", label_left=False):
+        super().__init__("NO", "", False)
+        self.label = label
+        self.label_left = label_left
+        self.setZValue(4.5)
+
+    def terminals(self):
+        return [self.mapToScene(QPointF(0, 0))]
+
+    def boundingRect(self):
+        w = 7 * len(self.label) + 12
+        return QRectF(-OL_TERM_R - 4 - (w if self.label_left else 0), -OL_TERM_R - 4,
+                      2 * OL_TERM_R + 8 + w, 2 * OL_TERM_R + 8)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addEllipse(QPointF(0, 0), OL_TERM_R + 3, OL_TERM_R + 3)
+        return path
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        col = QColor("#ff7002") if self.isSelected() else QColor("#1a1a1a")
+        painter.setPen(QPen(col, 1.4)); painter.setBrush(QBrush(QColor("white")))
+        painter.drawEllipse(QPointF(0, 0), OL_TERM_R, OL_TERM_R)
+        d = OL_TERM_R * 0.7
+        painter.drawLine(QPointF(-d, d), QPointF(d, -d))   # screw slot
+        if self.label:
+            painter.setPen(QColor("#1a1a1a")); painter.setFont(QFont("Arial", 8))
+            x, y = ol_terminal_text_pos(self)
+            painter.drawText(QPointF(x, y), self.label)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange and self.scene() is not None:
+            # Snap into line (same x or same y) with other screw terminals.
+            value = self.scene().align_terminal_point(value, exclude=self)
+        return super().itemChange(change, value)
+
+    def edit_label(self):
+        text, ok = QInputDialog.getText(None, "Screw Terminal",
+                                        "Terminal label (e.g. 1, 2, ALM+, TB1-3) — leave blank for none:",
+                                        text=self.label)
+        if ok:
+            self.prepareGeometryChange(); self.label = text.strip(); self.update()
+            if self.scene(): self.scene().layout_changed.emit()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        edit_a = menu.addAction("Edit Label…")
+        side_a = menu.addAction("Label on Right" if self.label_left else "Label on Left")
+        menu.addSeparator()
+        del_a = menu.addAction("Delete Terminal")
+        chosen = menu.exec_(event.screenPos())
+        sc = self.scene()
+        if chosen == edit_a:
+            self.edit_label(); return
+        if chosen == side_a:
+            self.prepareGeometryChange(); self.label_left = not self.label_left; self.update()
+        elif chosen == del_a and sc:
+            sc.removeItem(self)
+        if sc and chosen is not None:
+            sc.layout_changed.emit()
+
+    def to_dict(self):
+        return {"label": self.label, "label_left": self.label_left,
+                "x": self.pos().x(), "y": self.pos().y()}
+
+
 class OLLineItem(QGraphicsItem):
     """One straight free-drawn line segment. Select it and drag either end
     to adjust; right-click for solid/dashed or delete."""
@@ -6072,11 +6156,17 @@ class OLLineItem(QGraphicsItem):
 
     def contextMenuEvent(self, event):
         menu = QMenu()
+        click = event.scenePos()
+        near_end = min((self.p1, self.p2),
+                       key=lambda q: (q.x() - click.x()) ** 2 + (q.y() - click.y()) ** 2)
+        term_a = menu.addAction("End This Side With a Screw Terminal")
         dash_a = menu.addAction("Make Solid" if self.dashed else "Make Dashed")
         del_a = menu.addAction("Delete Line")
         chosen = menu.exec_(event.screenPos())
         sc = self.scene()
-        if chosen == dash_a:
+        if chosen == term_a and sc:
+            sc.add_terminal_at(near_end)
+        elif chosen == dash_a:
             self.dashed = not self.dashed; self.update()
         elif chosen == del_a and sc:
             sc.removeItem(self)
@@ -6145,7 +6235,49 @@ class OneLineScene(QGraphicsScene):
         return [i for i in self.items() if isinstance(i, OLLineItem)]
 
     def contacts(self):
+        return [i for i in self.items() if isinstance(i, OLContactItem) and not isinstance(i, OLTerminalItem)]
+
+    def terminal_items(self):
+        return [i for i in self.items() if isinstance(i, OLTerminalItem)]
+
+    def wired_items(self):
+        """Contacts + screw terminals — anything a wire end can sit on."""
         return [i for i in self.items() if isinstance(i, OLContactItem)]
+
+    def add_terminal(self, pos, label=""):
+        t = OLTerminalItem(label)
+        t.setPos(pos)   # not in the scene yet, so no alignment snap here
+        self.addItem(t)
+        self.layout_changed.emit()
+        return t
+
+    def add_terminal_at(self, pt):
+        """End a wire on a screw terminal: drop one on that end. If it sits
+        close to the row/column of other terminals it lines up with them, and
+        the wire end moves with it."""
+        for t in self.terminal_items():
+            if math.hypot(t.pos().x() - pt.x(), t.pos().y() - pt.y()) < 1:
+                return t
+        t = self.add_terminal(pt)
+        aligned = self.align_terminal_point(pt, exclude=t)
+        if aligned != pt:
+            t.setPos(aligned)   # lines up with the other terminals; the wire end moves with it
+        return t
+
+    def align_terminal_point(self, pt, exclude=None):
+        """Nudge pt onto the same column (x) and/or row (y) as the nearest
+        other screw terminal, when within OL_TERM_ALIGN_PX."""
+        x, y = pt.x(), pt.y()
+        bx = by = OL_TERM_ALIGN_PX
+        for t in self.terminal_items():
+            if t is exclude:
+                continue
+            q = t.pos()
+            if abs(q.x() - pt.x()) < bx:
+                bx, x = abs(q.x() - pt.x()), q.x()
+            if abs(q.y() - pt.y()) < by:
+                by, y = abs(q.y() - pt.y()), q.y()
+        return QPointF(x, y)
 
     def notes(self):
         return [i for i in self.items() if isinstance(i, OLNoteItem)]
@@ -6167,7 +6299,7 @@ class OneLineScene(QGraphicsScene):
         """May a wire end at `pt` be moved to `target` to keep it straight?
         Not if it's tied to another contact's terminal; along a box edge only
         while it stays on that edge."""
-        for c in self.contacts():
+        for c in self.wired_items():
             if c is exclude_contact:
                 continue
             for t in c.terminals():
@@ -6249,7 +6381,7 @@ class OneLineScene(QGraphicsScene):
         edge of a panel/booster box when close; grid when the grid is on."""
         best, best_d = None, OL_SNAP_PX
         cands = []
-        for c in self.contacts():
+        for c in self.wired_items():
             cands += c.terminals()
         for ln in self.free_lines():
             if ln is not exclude:
@@ -6521,7 +6653,7 @@ class OneLineScene(QGraphicsScene):
         self.layout_changed.emit()
 
     def clear_all(self):
-        for it in self.free_lines() + self.contacts() + self.notes():
+        for it in self.free_lines() + self.wired_items() + self.notes():
             self.removeItem(it)
         for n in list(self.all_nodes()):
             if n is not self.panel:
@@ -6658,7 +6790,8 @@ class OneLineScene(QGraphicsScene):
                 "general_notes": self.general_notes,
                 "free_lines": [ln.to_dict() for ln in self.free_lines()],
                 "contacts": [c.to_dict() for c in self.contacts()],
-                "notes": [n.to_dict() for n in self.notes()]}
+                "notes": [n.to_dict() for n in self.notes()],
+                "terminals": [t.to_dict() for t in self.terminal_items()]}
 
     def _apply_geom(self, node, cd):
         if "x" in cd and "y" in cd:
@@ -6744,6 +6877,10 @@ class OneLineScene(QGraphicsScene):
             c = OLContactItem(cd.get("kind", "NO"), cd.get("label", ""), cd.get("vertical", False))
             c.setPos(cd.get("x", 0.0), cd.get("y", 0.0))
             self.addItem(c)
+        for td in d.get("terminals", []) if not is_legacy_flat_format else []:
+            t = OLTerminalItem(td.get("label", ""), td.get("label_left", False))
+            t.setPos(td.get("x", 0.0), td.get("y", 0.0))
+            self.addItem(t)
         for nd in d.get("notes", []) if not is_legacy_flat_format else []:
             n = OLNoteItem(nd.get("text", ""), nd.get("size", 9), nd.get("bold", False), nd.get("boxed", False))
             n.setPos(nd.get("x", 0.0), nd.get("y", 0.0))
@@ -7415,7 +7552,8 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
         for q in ln.scene_points():
             xs.append(q.x()); ys.append(q.y())
     notes_free = scene.notes() if hasattr(scene, "notes") else []
-    for c in list(contacts) + list(notes_free):
+    term_items = scene.terminal_items() if hasattr(scene, "terminal_items") else []
+    for c in list(contacts) + list(notes_free) + list(term_items):
         r = c.mapRectToScene(c.boundingRect())
         xs += [r.left(), r.right()]; ys += [r.top(), r.bottom()]
 
@@ -7599,6 +7737,13 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
         for t in c.terminals():
             shape.draw_circle(tx(t.x(), t.y()), 1.6*scale)
             shape.finish(color=(0.1,0.1,0.1), fill=(0.1,0.1,0.1), width=0.5)
+    for t in term_items:
+        c0 = tx(t.pos().x(), t.pos().y())
+        shape.draw_circle(c0, OL_TERM_R*scale)
+        shape.finish(color=(0.1,0.1,0.1), fill=(1,1,1), width=1.0)
+        d = OL_TERM_R*0.7
+        shape.draw_line(tx(t.pos().x()-d, t.pos().y()+d), tx(t.pos().x()+d, t.pos().y()-d))
+        shape.finish(color=(0.1,0.1,0.1), width=1.0)
     for nt in notes_free:
         if nt.boxed:
             # Box sized from the PDF font itself, so it hugs the printed text.
@@ -7716,6 +7861,15 @@ def export_oneline_pdf(scene, path, project_meta=None, sheet_title="ONE-LINE DIA
             p = tx(nt.pos().x(), nt.pos().y() + lh*(i+1) - lh*0.3)
             page.insert_text(p, line, fontsize=nt.size*scale, fontname="hebo" if nt.bold else "helv",
                               color=(0.1,0.1,0.1))
+
+    # Screw terminal labels
+    for t in term_items:
+        if t.label:
+            lx, ly = ol_terminal_text_pos(t)
+            if t.label_left:   # right-align against the circle using the PDF font's own width
+                lx = -OL_TERM_R - 4 - fitz.get_text_length(t.label, fontname="helv", fontsize=6.5)
+            page.insert_text(tx(t.pos().x()+lx, t.pos().y()+ly), t.label, fontsize=6.5,
+                              fontname="helv", color=(0,0,0))
 
     # Dry contact labels + N.O./N.C. tags
     for c in contacts:
@@ -7962,6 +8116,7 @@ class DrawingDesigner(QDialog):
             lambda: self._ol_add_contact("NO"))
         self._ol_menu.addAction("+ Dry Contact — Normally Closed (N.C.)").triggered.connect(
             lambda: self._ol_add_contact("NC"))
+        self._ol_menu.addAction("+ Screw Terminal").triggered.connect(self._ol_add_terminal)
         self._ol_menu.addAction("+ Note (place anywhere)").triggered.connect(self._ol_add_note)
         self._ol_draw_lines_a = self._ol_menu.addAction("✏ Draw Lines")
         self._ol_draw_lines_a.setCheckable(True)
@@ -8326,6 +8481,15 @@ class DrawingDesigner(QDialog):
         c.edit_label()
         self._on_status("  Dry contact added — drag it into place · right-click to rotate, switch N.O./N.C. "
                         "or delete · use ✏ Draw Lines to wire it.")
+
+    def _ol_add_terminal(self):
+        cv = self.oneline_canvas
+        centre = cv.mapToScene(cv.viewport().rect().center())
+        t = self.oneline_scene.add_terminal(centre)
+        self.oneline_scene.clearSelection(); t.setSelected(True)
+        t.edit_label()
+        self._on_status("  Screw terminal added — drag it; it snaps into line with other terminals. Wires end on it "
+                        "(or right-click a line → End This Side With a Screw Terminal).")
 
     def _ol_add_note(self):
         text, ok = QInputDialog.getMultiLineText(self, "Add Note", "Note text (Enter for a new line):", "")
