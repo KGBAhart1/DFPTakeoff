@@ -2865,7 +2865,12 @@ class PipeSegmentItem(QGraphicsItem):
     def paint(self, painter, option, widget):
         painter.setRenderHint(QPainter.Antialiasing)
         col = QColor("#ff7002") if self.isSelected() else self._color
-        painter.setPen(QPen(col, self._width, Qt.SolidLine, Qt.RoundCap))
+        pen = QPen(col, self._width, Qt.SolidLine, Qt.RoundCap)
+        dash = getattr(self, "dash", None)   # optional dash pattern (paint booth line types)
+        if dash:
+            pen.setCapStyle(Qt.FlatCap)
+            pen.setDashPattern(dash)
+        painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self._path())
         exporting = getattr(self.scene(), "_exporting", False)

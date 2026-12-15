@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QFileDialog, QMenu, QLineEdit, QCheckBox, QAbstractItemView,
     QSizePolicy, QAction, QToolBar, QInputDialog, QApplication,
     QGraphicsRectItem, QGraphicsEllipseItem, QGraphicsLineItem,
-    QGraphicsTextItem, QStyledItemDelegate,
+    QGraphicsTextItem, QStyledItemDelegate, QListWidget, QListWidgetItem, QToolButton,
 )
 from PyQt5.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QFontMetricsF,
@@ -46,6 +46,42 @@ except ImportError:
 from suppression_designer import PipeSegmentItem, PIPE_COLORS, PIPE_W, PIPE_COL
 
 PIPE_SNAP_RADIUS = 14   # scene px: pipe ends snap to nozzles, cylinders, other pipe ends
+
+# Drawn line types. "pipe" uses the colour/thickness pickers; the others have a
+# fixed look so the drawing reads the same on every job (shown in the PDF legend).
+# key: (menu label, legend label, colour, width, dash pattern in pen-widths)
+LINE_KINDS = {
+    "pipe":         ("Agent Pipe",       "Agent piping (3/4\" NPT)",            None,      None, None),
+    "detection":    ("Detection Line",   "Detection line (fusible-link cable)", "#c0392b", 2,    [6, 3]),
+    "actuation":    ("Actuation Line",   "Actuation (N2 tubing UCH to SVAs)",   "#16a085", 2,    [8, 3, 2, 3]),
+    "shutdown":     ("Shutdown Cable",   "Shutdown / control cable",            "#8e44ad", 2,    [3, 3]),
+    "interconnect": ("Interconnection",  "Interconnection to other system",     "#1a1a1a", 2,    [10, 4]),
+}
+CABLE_KINDS = ("detection", "shutdown")   # mechanical cable runs -> corner pulleys / pulley tees
+
+# Accessory symbols: key: (name, badge text, colour)
+DEVICE_KINDS = {
+    "pull": ("Remote Pull Station",          "PULL", "#c0392b"),
+    "ms":   ("Microswitch",                  "MS",   "#2c3e50"),
+    "bell": ("Alarm Bell",                   "BELL", "#c0392b"),
+    "gas":  ("Gas Shutoff Valve",            "GAS",  "#d35400"),
+    "ext":  ("Portable Extinguisher",        "EXT",  "#c0392b"),
+    "uch":  ("Universal Control Head (UCH)", "UCH",  "#7f8c8d"),
+}
+
+# Common shutdowns / interlocks offered in Project Info (NFPA 17 / 33)
+STANDARD_SHUTDOWNS = [
+    "Spray guns (paint / air supply)",
+    "Make-up air unit",
+    "Booth heater — gas valve (manual reset)",
+    "Exhaust fan(s)",
+    "Power to spray-area equipment",
+    "Mixing / shaker equipment power",
+    "Paint pumps",
+    "Room exhaust",
+    "Alarm bell (sounds on discharge)",
+    "Building fire alarm panel (alarm signal)",
+]
 
 
 def _projects_dir():
@@ -168,6 +204,7 @@ BOOTH_TYPES = [
     "Down-Draft – Side Exhaust",
     "Enclosed Spray Booth",
     "Semi-Down-Draft / Cross-Flow",
+    "Paint Mixing Room",
 ]
 
 # Detection devices (§3-2.4 & §3-2.5)
@@ -1156,7 +1193,7 @@ class CylinderItem(QGraphicsItem):
         self._hover = False
 
     def boundingRect(self):
-        return QRectF(0, 0, 48, 100)
+        return QRectF(-16, 0, 80, 108)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.Antialiasing)
@@ -1170,10 +1207,11 @@ class CylinderItem(QGraphicsItem):
         # Valve nub
         painter.setBrush(QBrush(col.darker(120)))
         painter.drawRoundedRect(QRectF(18, 2, 12, 10), 3, 3)
-        # Label text
-        painter.setPen(QPen(Qt.white))
-        painter.setFont(QFont("Arial", 7, QFont.Bold))
-        painter.drawText(QRectF(4, 34, 40, 40), Qt.AlignCenter, self.label)
+        # Model label UNDER the body in dark text — inside the narrow body it got
+        # clipped ("ND-2") once the drawing was scaled into the PDF.
+        painter.setPen(QPen(QColor("#1a1a1a")))
+        painter.setFont(QFont("Arial", 8, QFont.Bold))
+        painter.drawText(QRectF(-16, 90, 80, 16), Qt.AlignCenter, self.label)
         if self._hover or self.isSelected():
             painter.setPen(QPen(QColor(_PALETTE_ORANGE), 1.5, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
@@ -1194,7 +1232,138 @@ class CylinderItem(QGraphicsItem):
         else:
             for act, c in zip(acts, CYLINDERS):
                 if chosen == act:
-                    self.label = c["model"]; self.update(); break
+                    self.label = c["model"]; self.update()
+                    if self._scene_ref:   # BOM cylinders follow the drawing
+                        self._scene_ref.zones_changed.emit()
+                    break
+
+
+class DeviceItem(QGraphicsItem):
+    """Accessory symbol (pull station, microswitch, bell, gas valve, extinguisher,
+    control head) with an editable label underneath. Counted into the BOM."""
+    ITEM_TYPE = "device"
+
+    def __init__(self, kind="pull", label=None, scene_ref=None):
+        super().__init__()
+        self.kind = kind if kind in DEVICE_KINDS else "pull"
+        self.label = DEVICE_KINDS[self.kind][0] if label is None else label
+        self._scene_ref = scene_ref
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        self.setZValue(2)
+
+    def boundingRect(self):
+        w = max(60, 6 * len(self.label))
+        return QRectF(-w / 2, -16, w, 44)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing)
+        name, badge, colhex = DEVICE_KINDS[self.kind]
+        col = QColor(_PALETTE_ORANGE) if self.isSelected() else QColor(colhex)
+        painter.setPen(QPen(col.darker(130), 1.4)); painter.setBrush(QBrush(col))
+        if self.kind == "bell":
+            painter.drawEllipse(QPointF(0, 0), 13, 13)
+        elif self.kind == "gas":            # valve bow-tie
+            painter.drawPolygon(QPolygonF([QPointF(-14, -9), QPointF(0, 0), QPointF(-14, 9)]))
+            painter.drawPolygon(QPolygonF([QPointF(14, -9), QPointF(0, 0), QPointF(14, 9)]))
+            painter.drawLine(QPointF(0, 0), QPointF(0, -12))
+        elif self.kind == "ext":            # extinguisher capsule + horn
+            painter.drawRoundedRect(QRectF(-7, -12, 14, 26), 6, 6)
+            painter.drawLine(QPointF(0, -12), QPointF(8, -15))
+        else:
+            painter.drawRoundedRect(QRectF(-15, -11, 30, 22), 3, 3)
+        if self.kind not in ("gas", "ext"):
+            painter.setPen(QPen(Qt.white)); painter.setFont(QFont("Arial", 6, QFont.Bold))
+            painter.drawText(QRectF(-15, -11, 30, 22), Qt.AlignCenter, badge)
+        painter.setPen(QPen(QColor("#1a1a1a"))); painter.setFont(QFont("Arial", 7))
+        r = self.boundingRect()
+        painter.drawText(QRectF(r.left(), 14, r.width(), 14), Qt.AlignCenter, self.label)
+
+    def edit_label(self):
+        text, ok = QInputDialog.getText(None, DEVICE_KINDS[self.kind][0], "Label shown on the drawing:",
+                                        text=self.label)
+        if ok:
+            self.prepareGeometryChange(); self.label = text.strip(); self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        self.edit_label()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        edit_a = menu.addAction("Edit Label…")
+        del_a = menu.addAction(f"Delete {DEVICE_KINDS[self.kind][0]}")
+        chosen = menu.exec_(event.screenPos())
+        if chosen == edit_a:
+            self.edit_label()
+        elif chosen == del_a and self._scene_ref:
+            QTimer.singleShot(0, lambda: self._scene_ref.remove_device(self))
+
+    def to_dict(self):
+        return {"kind": self.kind, "label": self.label, "x": self.pos().x(), "y": self.pos().y()}
+
+
+class BoothTextItem(QGraphicsItem):
+    """Free text placed anywhere on the drawing (e.g. "TO MIXING ROOM SYSTEM")."""
+    ITEM_TYPE = "booth_text"
+
+    def __init__(self, text="", size=9, bold=False):
+        super().__init__()
+        self.text, self.size, self.bold = text, size, bold
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        self.setZValue(3)
+
+    def _font(self):
+        return QFont("Arial", int(self.size), QFont.Bold if self.bold else QFont.Normal)
+
+    def boundingRect(self):
+        fm = QFontMetricsF(self._font())
+        lines = self.text.split("\n") or [""]
+        w = max([fm.horizontalAdvance(l) for l in lines] + [20])
+        return QRectF(-3, -3, w + 6, fm.height() * len(lines) + 6)
+
+    def paint(self, painter, option, widget=None):
+        painter.setFont(self._font())
+        painter.setPen(QPen(QColor(_PALETTE_ORANGE if self.isSelected() else "#1a1a1a")))
+        fm = QFontMetricsF(self._font())
+        for i, line in enumerate(self.text.split("\n")):
+            painter.drawText(QPointF(0, fm.ascent() + i * fm.height()), line)
+
+    def edit_text(self):
+        text, ok = QInputDialog.getMultiLineText(None, "Text on Drawing", "Text:", self.text)
+        if ok:
+            sc = self.scene()
+            if not text.strip():
+                if sc: sc.removeItem(self)
+                return
+            self.prepareGeometryChange(); self.text = text.rstrip(); self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        self.edit_text()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu()
+        edit_a = menu.addAction("Edit Text…")
+        size_m = menu.addMenu("Text Size")
+        acts = {}
+        for sz in (7, 8, 9, 10, 12, 14):
+            a = size_m.addAction(f"{sz} pt"); a.setCheckable(True); a.setChecked(sz == self.size); acts[a] = sz
+        bold_a = menu.addAction("Bold"); bold_a.setCheckable(True); bold_a.setChecked(self.bold)
+        del_a = menu.addAction("Delete Text")
+        chosen = menu.exec_(event.screenPos())
+        if chosen == edit_a:
+            self.edit_text(); return
+        self.prepareGeometryChange()
+        if chosen in acts:
+            self.size = acts[chosen]
+        elif chosen == bold_a:
+            self.bold = not self.bold
+        elif chosen == del_a and self.scene():
+            self.scene().removeItem(self); return
+        self.update()
+
+    def to_dict(self):
+        return {"text": self.text, "size": self.size, "bold": self.bold, "x": self.pos().x(), "y": self.pos().y()}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1221,7 +1390,9 @@ class BoothScene(QGraphicsScene):
         self._pipe_preview = None    # QPointF: current mouse position
         self._pipe_color   = QColor(PIPE_COL)
         self._pipe_width   = PIPE_W
+        self._pipe_kind    = "pipe"  # which LINE_KINDS entry the draw tool makes
         self._exporting    = False   # hides pipe end-dots / handles in the PDF
+        self._device_items: list[DeviceItem] = []
 
     # ── Piping ───────────────────────────────────────────────────────────────
 
@@ -1232,25 +1403,120 @@ class BoothScene(QGraphicsScene):
         for p in self.all_pipes():
             self.removeItem(p)
 
-    def add_pipe(self, p1, p2, color=None, width=None, curved=False, ctrl=None):
+    def add_pipe(self, p1, p2, color=None, width=None, curved=False, ctrl=None, kind=None):
+        kind = kind or self._pipe_kind
+        if kind not in LINE_KINDS:
+            kind = "pipe"
+        _, _, k_col, k_w, k_dash = LINE_KINDS[kind]
+        if kind != "pipe":
+            color, width = k_col, k_w
         seg = PipeSegmentItem(QPointF(p1), QPointF(p2),
                               color=QColor(color) if color else QColor(self._pipe_color),
                               width=width or self._pipe_width)
+        seg.kind = kind
+        seg.dash = k_dash
         if curved and ctrl is not None:
             seg._curved = True
             seg._ctrl = QPointF(ctrl)
         self.addItem(seg)
+        self.zones_changed.emit()     # pipe length / fittings / pulleys feed the BOM
         return seg
 
     def pipe_to_dict(self, seg):
         return {"x1": seg._p1.x(), "y1": seg._p1.y(), "x2": seg._p2.x(), "y2": seg._p2.y(),
                 "curved": seg._curved, "ctrl_x": seg._ctrl.x(), "ctrl_y": seg._ctrl.y(),
-                "color": seg._color.name(), "width": seg._width}
+                "color": seg._color.name(), "width": seg._width,
+                "kind": getattr(seg, "kind", "pipe")}
+
+    def line_kinds_used(self):
+        return sorted({getattr(p, "kind", "pipe") for p in self.all_pipes()},
+                      key=lambda k: list(LINE_KINDS).index(k))
+
+    def _seg_length_ft(self, seg):
+        """Real length of a drawn segment. Lines along the booth's depth axis are
+        drawn foreshortened (isometric), so scale those back up."""
+        dx, dy = seg._p2.x() - seg._p1.x(), seg._p2.y() - seg._p1.y()
+        L = math.hypot(dx, dy)
+        if L < 0.5:
+            return 0.0
+        ax, ay = math.cos(_ISO_ANG), -math.sin(_ISO_ANG)
+        if abs(dx * ax + dy * ay) / L > 0.995:   # along the depth axis
+            return L / (PX_PER_FT * _ISO_DSF)
+        return L / PX_PER_FT
+
+    def line_stats(self, kinds):
+        """(length_ft, corners, tees) for drawn runs of the given kinds. A joint
+        where 2 runs meet at an angle is a corner (elbow / corner pulley); 3 or
+        more meeting is a tee. A pipe end on a nozzle with the run continuing
+        through it counts as a tee (branch to the nozzle)."""
+        segs = [p for p in self.all_pipes() if getattr(p, "kind", "pipe") in kinds]
+        length = sum(self._seg_length_ft(sg) for sg in segs)
+        joints = {}
+        for sg in segs:
+            for a, b in ((sg._p1, sg._p2), (sg._p2, sg._p1)):
+                key = (round(a.x()), round(a.y()))
+                joints.setdefault(key, []).append((b.x() - a.x(), b.y() - a.y()))
+        noz_pts = {(round(n.scenePos().x()), round(n.scenePos().y())) for n in self._nozzle_items}
+        corners = tees = 0
+        for key, dirs in joints.items():
+            k = len(dirs)
+            if k >= 3 or (k == 2 and key in noz_pts and "pipe" in kinds):
+                tees += 1
+            elif k == 2:
+                (x1, y1), (x2, y2) = dirs
+                n1, n2 = math.hypot(x1, y1), math.hypot(x2, y2)
+                if n1 and n2 and abs((x1 * x2 + y1 * y2) / (n1 * n2) + 1) > 0.01:   # not a straight run
+                    corners += 1
+        return length, corners, tees
+
+    # ── Devices + text ───────────────────────────────────────────────────────
+
+    def add_device(self, kind, sx=0.0, sy=0.0, label=None):
+        item = DeviceItem(kind, label, self)
+        item.setPos(sx, sy)
+        self.addItem(item)
+        self._device_items.append(item)
+        self.zones_changed.emit()
+        return item
+
+    def remove_device(self, item):
+        self._device_items = [d for d in self._device_items if d is not item]
+        self.removeItem(item)
+        self.zones_changed.emit()
+
+    def clear_devices(self):
+        for d in list(self._device_items):
+            self.removeItem(d)
+        self._device_items.clear()
+
+    def all_devices(self):
+        return list(self._device_items)
+
+    def device_counts(self):
+        out = {}
+        for d in self._device_items:
+            out[d.kind] = out.get(d.kind, 0) + 1
+        return out
+
+    def all_texts(self):
+        return [i for i in self.items() if isinstance(i, BoothTextItem)]
+
+    def add_text(self, text, sx=0.0, sy=0.0, size=9, bold=False):
+        t = BoothTextItem(text, size, bold)
+        t.setPos(sx, sy)
+        self.addItem(t)
+        return t
+
+    def clear_texts(self):
+        for t in self.all_texts():
+            self.removeItem(t)
 
     def _snap_point(self, pt):
         """Nearest nozzle / cylinder / existing pipe end within snap range, else pt."""
         cands = [n.scenePos() for n in self._nozzle_items]
         cands += [c.scenePos() for c in self._cyl_items]
+        cands += [d.scenePos() for d in self._device_items]
+        cands += [l.scenePos() for l in self._link_items]
         for p in self.all_pipes():
             cands += [p._p1, p._p2]
         best, best_d = None, PIPE_SNAP_RADIUS
@@ -1304,10 +1570,16 @@ class BoothScene(QGraphicsScene):
             for v in self.views(): v.viewport().update()
             return
         if event.key() == Qt.Key_Delete:
-            pipes = [i for i in self.selectedItems() if getattr(i, "ITEM_TYPE", "") == "pipe_segment"]
-            if pipes:
-                for p in pipes:
+            sel = self.selectedItems()
+            pipes = [i for i in sel if getattr(i, "ITEM_TYPE", "") == "pipe_segment"]
+            texts = [i for i in sel if isinstance(i, BoothTextItem)]
+            devs = [i for i in sel if isinstance(i, DeviceItem)]
+            if pipes or texts or devs:
+                for p in pipes + texts:
                     self.removeItem(p)
+                for d in devs:
+                    self.remove_device(d)
+                self.zones_changed.emit()
                 return
         super().keyPressEvent(event)
 
@@ -1475,7 +1747,54 @@ class BoothScene(QGraphicsScene):
     def nozzle_changed(self):
         """A nozzle was moved/retyped/added: the BOM and zone counts follow the
         nozzles actually placed on the canvas, so refresh them."""
+        self.adopt_free_nozzles()
         self.zones_changed.emit()
+
+    def zone_polygon(self, z):
+        """Scene-coordinate outline of a zone's isometric box (front face + top/side)."""
+        x0, y0 = z.x * PX_PER_FT, z.y * PX_PER_FT
+        w, h = z.length * PX_PER_FT, z.height * PX_PER_FT
+        dx, dy = _ddx(z.width), _ddy(z.width)
+        pts = [(0, 0), (dx, dy), (w + dx, dy), (w + dx, h + dy), (w, h), (0, h)]
+        return QPolygonF([QPointF(x0 + a, y0 + b) for a, b in pts])
+
+    def adopt_free_nozzles(self):
+        """A free-standing nozzle sitting inside a zone belongs to that zone, so
+        the zone's label, the sidebar count and the BOM all agree (a 4th TF
+        dropped into a 3-TF work area must read 4x TF, not 3x). Prefers a zone
+        using the same nozzle type, then the smallest zone that contains it."""
+        zones = self.all_zones()
+        if not zones:
+            return
+        for n in self._nozzle_items:
+            if n.zone_uid is not None:
+                continue
+            pt = n.scenePos()
+            hits = [z for z in zones if self.zone_polygon(z).containsPoint(pt, Qt.OddEvenFill)]
+            if hits:
+                hits.sort(key=lambda z: (z.nozzle_type != n.nozzle_type, z.length * z.width))
+                n.zone_uid = hits[0].uid
+
+    def _free_spot(self, x, y, step=26):
+        """Nearest spot to (x, y), stepping right, not on top of another nozzle."""
+        for i in range(40):
+            cx = x + i * step
+            if all(math.hypot(n.pos().x() - cx, n.pos().y() - y) > 12 for n in self._nozzle_items):
+                return cx, y
+        return x, y
+
+    def destack_nozzles(self):
+        """Separate nozzles sitting exactly on top of each other — two TFs at the
+        same spot print as one ("can't see 2 nozzles")."""
+        seen = []
+        moved = 0
+        for n in self._nozzle_items:
+            p = n.pos()
+            if any(math.hypot(p.x() - q.x(), p.y() - q.y()) < 4 for q in seen):
+                fx, fy = self._free_spot(p.x(), p.y())
+                n.setPos(fx, fy); moved += 1
+            seen.append(n.pos())
+        return moved
 
     def zone_nozzle_count(self, uid):
         return sum(1 for n in self._nozzle_items if n.zone_uid == uid)
@@ -1491,6 +1810,7 @@ class BoothScene(QGraphicsScene):
         z = zone_item.zone
         cx = z.x*PX_PER_FT + z.length*PX_PER_FT/2 + _ddx(z.width)/2
         cy = z.y*PX_PER_FT + _ddy(z.width)/2 + 10
+        cx, cy = self._free_spot(cx, cy)    # never stack it on an existing nozzle
         n = self.add_nozzle(z.nozzle_type, cx, cy)
         n.zone_uid = z.uid
         n.setSelected(True)
@@ -1543,11 +1863,13 @@ class BoothScene(QGraphicsScene):
         item.setPos(sx, sy)
         self.addItem(item)
         self._link_items.append(item)
+        self.zones_changed.emit()
         return item
 
     def remove_link(self, item: LinkItem):
         self._link_items = [l for l in self._link_items if l is not item]
         self.removeItem(item)
+        self.zones_changed.emit()
 
     def clear_links(self):
         for l in list(self._link_items):
@@ -1565,11 +1887,19 @@ class BoothScene(QGraphicsScene):
         item.setPos(sx, sy)
         self.addItem(item)
         self._cyl_items.append(item)
+        self.zones_changed.emit()
         return item
 
     def remove_cylinder(self, item: CylinderItem):
         self._cyl_items = [c for c in self._cyl_items if c is not item]
         self.removeItem(item)
+        self.zones_changed.emit()
+
+    def cylinder_counts(self):
+        out = {}
+        for c in self._cyl_items:
+            out[c.label] = out.get(c.label, 0) + 1
+        return out
 
     def clear_cylinders(self):
         for c in list(self._cyl_items):
@@ -2073,12 +2403,20 @@ class BOMPanel(QWidget):
 
     def refresh(self, zones: list[ZoneData], cylinder_model: str, detector_type: str,
                 num_pull_stations: int = 1, has_elec_actuator: bool = False,
-                placed_by_type=None, zone_placed=None):
+                placed_by_type=None, zone_placed=None, placed_cylinders=None,
+                placed_links=None, devices=None, pipe_stats=None, cable_stats=None,
+                shutdowns=None):
         self._last_args = dict(zones=zones, cylinder_model=cylinder_model,
                                detector_type=detector_type,
                                num_pull_stations=num_pull_stations,
                                has_elec_actuator=has_elec_actuator,
-                               placed_by_type=placed_by_type, zone_placed=zone_placed)
+                               placed_by_type=placed_by_type, zone_placed=zone_placed,
+                               placed_cylinders=placed_cylinders, placed_links=placed_links,
+                               devices=devices, pipe_stats=pipe_stats, cable_stats=cable_stats,
+                               shutdowns=shutdowns)
+        devices = devices or {}
+        shutdowns = shutdowns or []
+        shut_txt = " ".join(shutdowns).lower()
         # Nozzle quantities follow what is actually placed on the canvas (auto-laid-out,
         # added, moved or deleted by the user). Without a scene, fall back to the DIOM calc.
         nozzles = {}
@@ -2094,6 +2432,10 @@ class BOMPanel(QWidget):
                 have = zone_placed.get(z.uid, 0)
                 if have < z.nozzle_count:
                     all_warnings.append(f"[{z.label}] {have} nozzle(s) placed, {z.nozzle_count} required by the DIOM calc")
+            nm = (z.label or "").lower()
+            if z.nozzle_type == NOZZLE_TF and any(k in nm for k in ("plenum", "duct", "exhaust", "fan")):
+                all_warnings.append(f"[{z.label}] uses TF nozzles — plenum / duct / exhaust zones normally "
+                                    f"use DP nozzles (edit the zone's nozzle type)")
 
         total_nozzles = sum(nozzles.values())
 
@@ -2102,8 +2444,16 @@ class BOMPanel(QWidget):
         # This is a simplified recommendation; exact selection requires piping balance check
         calc_cyls = self._recommend_cylinders(zones, cylinder_model, total_nozzles)
         cyl_edited = self._cyl_rows is not None
-        cyl_rows = ([list(r) for r in self._cyl_rows] if cyl_edited
-                    else [[m, q] for m, q in calc_cyls.items()])
+        if cyl_edited:
+            cyl_rows = [list(r) for r in self._cyl_rows]
+        elif placed_cylinders:
+            # Cylinders drawn on the canvas are the design: the BOM lists exactly
+            # those (the drawing showed IND-45 while the BOM said IND-70).
+            order = [c["model"] for c in CYLINDERS]
+            cyl_rows = [[m, q] for m, q in sorted(placed_cylinders.items(),
+                                                   key=lambda kv: order.index(kv[0]) if kv[0] in order else 99)]
+        else:
+            cyl_rows = [[m, q] for m, q in calc_cyls.items()]
         self._cur_cyl_rows = cyl_rows
         cyls_needed = {}
         for m, q in cyl_rows:
@@ -2111,11 +2461,12 @@ class BOMPanel(QWidget):
                 cyls_needed[m] = cyls_needed.get(m, 0) + q
         total_cyls = sum(cyls_needed.values())
 
-        if cyl_edited:
-            cap_total = sum(self._MAX_NOZZLES.get(m, 4) * q for m, q in cyls_needed.items())
-            if total_nozzles > cap_total:
-                all_warnings.append(f"Edited cylinders support {cap_total} nozzle(s); "
-                                    f"design has {total_nozzles}")
+        cap_total = sum(self._MAX_NOZZLES.get(m, 4) * q for m, q in cyls_needed.items())
+        self._cap_total, self._total_nozzles = cap_total, total_nozzles
+        if (cyl_edited or placed_cylinders) and total_nozzles > cap_total:
+            src = "Edited" if cyl_edited else "Drawn"
+            all_warnings.append(f"{src} cylinders support {cap_total} nozzle(s); design has {total_nozzles}")
+
 
         # Build BOM — (key, name, P/N, calculated qty)
         items = []
@@ -2154,16 +2505,52 @@ class BOMPanel(QWidget):
             # Recommend at least 1 link per nozzle in the work area + 1 at each duct entrance
             work_nozzles = nozzles.get(NOZZLE_TF, 0)
             duct_nozzles = nozzles.get(NOZZLE_DP, 0)
-            det_qty = work_nozzles + duct_nozzles + 1  # +1 for UCH
+            det_calc = work_nozzles + duct_nozzles + 1  # +1 for UCH
+            if placed_links:
+                det_qty = placed_links          # the links shown on the drawing
+                if placed_links < det_calc:
+                    all_warnings.append(f"Detection: {placed_links} link(s) on the drawing, "
+                                        f"{det_calc} recommended")
+            else:
+                det_qty = det_calc
+                if zones:
+                    all_warnings.append(f"Detection: {det_calc} link(s) in the BOM but none shown on the "
+                                        f"drawing — add them with + Link/Detector")
             items.append(("detector", detector_type, self._det_part(detector_type), det_qty))
             items.append(("link_housing", "Universal-Link Housing Kit", "B120064", det_qty))
 
-        # Accessories
-        items.append(("pull", "Remote Manual Release Pull Station", "87-120110-001", max(1, num_pull_stations)))
-        items.append(("microswitch", 'Microswitch Kit (for shutdowns)', "B120039", 2))
+        # Accessories (symbols placed on the drawing count; shutdown list fills gaps)
+        items.append(("pull", "Remote Manual Release Pull Station", "87-120110-001",
+                      max(1, num_pull_stations, devices.get("pull", 0))))
+        items.append(("microswitch", 'Microswitch Kit (for shutdowns)', "B120039", devices.get("ms", 0) or 2))
         items.append(("cable", '1/16" Control Cable (500 ft roll)', "219649", 1))
         if has_elec_actuator:
             items.append(("elec_act", "Electrical Actuator", "B100034", num_systems))
+        gas_qty = devices.get("gas", 0) or (1 if "gas valve" in shut_txt else 0)
+        if gas_qty:
+            items.append(("gas_valve", "Gas Shutoff Valve - booth heater (manual reset)", "-", gas_qty))
+            if not devices.get("gas") and "gas valve" in shut_txt:
+                all_warnings.append("Booth heater gas valve is in the shutdown list but not shown on the drawing")
+        bell_qty = devices.get("bell", 0) or (1 if "bell" in shut_txt else 0)
+        if bell_qty:
+            items.append(("bell", "Alarm Bell", "-", bell_qty))
+            if not devices.get("bell") and "bell" in shut_txt:
+                all_warnings.append("Alarm bell is in the shutdown list but not shown on the drawing")
+        if devices.get("ext"):
+            items.append(("extinguisher", "Portable Fire Extinguisher", "-", devices["ext"]))
+        if cable_stats:
+            _, corners, ctees = cable_stats
+            if corners:
+                items.append(("corner_pulley", "Corner Pulley (detection / shutdown cable)", "-", corners))
+            if ctees:
+                items.append(("pulley_tee", "Pulley Tee (detection / shutdown cable)", "-", ctees))
+        if pipe_stats and pipe_stats[0] > 0:
+            pft, elbows, ptees = pipe_stats
+            items.append(("pipe_ft", '3/4" Sch. 40 Pipe - ft (measured from drawing)', "-", math.ceil(pft)))
+            if elbows:
+                items.append(("elbow", '3/4" 90° Elbow', "-", elbows))
+            if ptees:
+                items.append(("tee", '3/4" Tee', "-", ptees))
 
         # Populate table
         self._populating = True
@@ -2222,6 +2609,11 @@ class BOMPanel(QWidget):
             f"<b>Nozzles:</b> {noz_summary or '—'}<br>"
             f"<b>Total Nozzles:</b> {total_nozzles}"
         )
+
+    def cylinder_limits(self):
+        """[(model, qty, max_nozzles_each)] + totals, for the drawing's limits table."""
+        rows = [(m, q, self._MAX_NOZZLES.get(m, 4)) for m, q in self._cur_cyl_rows if q > 0]
+        return rows, getattr(self, "_cap_total", 0), getattr(self, "_total_nozzles", 0)
 
     # Max nozzles per cylinder per DIOM §4-5.2 (Tables 4-6 through 4-20).
     # IND-21 = DC-21 (21 lb), IND-45 = DC-45 (45 lb), IND-70 = DC-70 (70 lb).
@@ -2296,6 +2688,40 @@ class PaintBoothProjectInfoDialog(QDialog):
         rev_row.addWidget(self._rev_date); rev_row.addStretch()
         _row("Revision:", rev_widget)
 
+        self._title = QLineEdit(m.get("drawing_title", ""))
+        self._title.setPlaceholderText("Blank = automatic (e.g. Paint Mixing Room Suppression System)")
+        _row("Drawing Title:", self._title)
+
+        self._interconnect = QLineEdit(m.get("interconnect", ""))
+        self._interconnect.setPlaceholderText("e.g. Interconnected with Mixing Room system — common release")
+        _row("Interconnection:", self._interconnect)
+
+        layout.addWidget(QLabel("System shutdowns / interlocks (printed on the drawing):"))
+        self._shut_list = QListWidget(); self._shut_list.setFixedHeight(150)
+        chosen = list(m.get("shutdowns", []))
+        for name in STANDARD_SHUTDOWNS + [c for c in chosen if c not in STANDARD_SHUTDOWNS]:
+            it = QListWidgetItem(name)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if name in chosen else Qt.Unchecked)
+            self._shut_list.addItem(it)
+        layout.addWidget(self._shut_list)
+        add_row = QHBoxLayout()
+        self._shut_new = QLineEdit(); self._shut_new.setPlaceholderText("Add another shutdown…")
+        add_btn = QPushButton("Add")
+        def _add_shutdown():
+            t = self._shut_new.text().strip()
+            if t:
+                it = QListWidgetItem(t); it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked); self._shut_list.addItem(it); self._shut_new.clear()
+        add_btn.clicked.connect(_add_shutdown); self._shut_new.returnPressed.connect(_add_shutdown)
+        add_row.addWidget(self._shut_new); add_row.addWidget(add_btn)
+        layout.addLayout(add_row)
+
+        self._seq_op = QCheckBox("Print a sequence-of-operation note (how the system is detected, "
+                                 "released and what it shuts down)")
+        self._seq_op.setChecked(m.get("seq_op", True))
+        layout.addWidget(self._seq_op)
+
         self._notes = QTextEdit(m.get("notes", ""))
         self._notes.setPlaceholderText("Any additional notes…")
         self._notes.setFixedHeight(72)
@@ -2320,6 +2746,11 @@ class PaintBoothProjectInfoDialog(QDialog):
             "revision":   self._revision.text().strip() or "A",
             "rev_date":   self._rev_date.text().strip(),
             "notes":      self._notes.toPlainText().strip(),
+            "drawing_title": self._title.text().strip(),
+            "interconnect":  self._interconnect.text().strip(),
+            "shutdowns":  [self._shut_list.item(i).text() for i in range(self._shut_list.count())
+                           if self._shut_list.item(i).checkState() == Qt.Checked],
+            "seq_op":     self._seq_op.isChecked(),
         }
 
 
@@ -2385,20 +2816,38 @@ class PaintBoothDesigner(QDialog):
             ("＋ Cylinder",    self._add_cylinder),
         ]:
             a = QAction(label, self); a.triggered.connect(slot); tb.addAction(a)
+        dev_btn = QToolButton(); dev_btn.setText("＋ Device ▾"); dev_btn.setPopupMode(QToolButton.InstantPopup)
+        dev_btn.setStyleSheet("QToolButton{color:white;padding:4px 8px;}QToolButton::menu-indicator{image:none;}")
+        dev_menu = QMenu(dev_btn)
+        for key, (name, _b, _c) in DEVICE_KINDS.items():
+            dev_menu.addAction(name).triggered.connect(lambda _=False, k=key: self._add_device(k))
+        dev_btn.setMenu(dev_menu)
+        tb.addWidget(dev_btn)
+        a = QAction("＋ Text", self); a.setToolTip("Place text anywhere on the drawing")
+        a.triggered.connect(self._add_text); tb.addAction(a)
         tb.addSeparator()
         # ── Piping (same tool as the Kitchen Suppression Designer) ──
-        self._pipe_action = QAction("✏ Draw Pipe", self)
+        self._pipe_action = QAction("✏ Draw", self)
         self._pipe_action.setCheckable(True)
         self._pipe_action.setToolTip("Draw piping runs: click to place points (chains automatically),\n"
                                      "right-click to end a run, Ctrl = any angle, Esc = cancel.\n"
                                      "Right-click / drag the middle of a pipe to curve it; Del deletes.")
         self._pipe_action.toggled.connect(self._toggle_pipe_draw)
         tb.addAction(self._pipe_action)
+        self._line_kind_cb = QComboBox(); self._line_kind_cb.setFixedWidth(128)
+        self._line_kind_cb.setToolTip("What the ✏ Draw tool draws: agent pipe, detection line, actuation (N2) "
+                                      "tubing, shutdown cable or interconnection — each has its own line style "
+                                      "and is listed in the PDF legend")
+        for key, (menu_lbl, *_r) in LINE_KINDS.items():
+            self._line_kind_cb.addItem(menu_lbl, key)
+        self._line_kind_cb.currentIndexChanged.connect(self._on_line_kind_changed)
         _cb_style = ("QComboBox{background:#3a3d3e;color:#efe6e1;border:1px solid #666;"
                      "border-radius:3px;padding:3px 6px;font-size:11px;font-weight:bold;}"
                      "QComboBox:hover{border:1px solid #ff7002;}"
                      "QComboBox QAbstractItemView{background:#2d3030;color:#efe6e1;"
                      "selection-background-color:#ff7002;selection-color:white;}")
+        self._line_kind_cb.setStyleSheet(_cb_style)
+        tb.addWidget(self._line_kind_cb)
         self._pipe_col_cb = QComboBox(); self._pipe_col_cb.setFixedWidth(90)
         self._pipe_col_cb.setStyleSheet(_cb_style); self._pipe_col_cb.setToolTip("Pipe colour")
         for name, hexcol in PIPE_COLORS:
@@ -2604,7 +3053,13 @@ class PaintBoothDesigner(QDialog):
                           num_pull_stations=self.sp_pull.value(),
                           has_elec_actuator=self.chk_elec.isChecked(),
                           placed_by_type=self._scene.placed_counts_by_type(),
-                          zone_placed={z.uid: self._scene.zone_nozzle_count(z.uid) for z in zones})
+                          zone_placed={z.uid: self._scene.zone_nozzle_count(z.uid) for z in zones},
+                          placed_cylinders=self._scene.cylinder_counts(),
+                          placed_links=len(self._scene.all_links()),
+                          devices=self._scene.device_counts(),
+                          pipe_stats=self._scene.line_stats(("pipe",)),
+                          cable_stats=self._scene.line_stats(CABLE_KINDS),
+                          shutdowns=(self._project_meta or {}).get("shutdowns", []))
 
     def _add_nozzle(self, nozzle_type):
         """Drop a nozzle at the centre of the current view."""
@@ -2615,6 +3070,25 @@ class PaintBoothDesigner(QDialog):
     def _add_link(self):
         centre = self._canvas.mapToScene(self._canvas.viewport().rect().center())
         self._scene.add_link(self.det_combo.currentText(), centre.x(), centre.y())
+
+    def _add_device(self, kind):
+        centre = self._canvas.mapToScene(self._canvas.viewport().rect().center())
+        d = self._scene.add_device(kind, centre.x(), centre.y())
+        self._scene.clearSelection(); d.setSelected(True)
+
+    def _add_text(self):
+        text, ok = QInputDialog.getMultiLineText(self, "Text on Drawing", "Text:", "")
+        if ok and text.strip():
+            centre = self._canvas.mapToScene(self._canvas.viewport().rect().center())
+            t = self._scene.add_text(text.rstrip(), centre.x(), centre.y())
+            self._scene.clearSelection(); t.setSelected(True)
+
+    def _on_line_kind_changed(self, idx):
+        kind = self._line_kind_cb.itemData(idx) or "pipe"
+        self._scene._pipe_kind = kind
+        self._pipe_col_cb.setEnabled(kind == "pipe"); self._pipe_w_cb.setEnabled(kind == "pipe")
+        if not self._pipe_action.isChecked():
+            self._pipe_action.setChecked(True)
 
     def _add_cylinder(self):
         centre = self._canvas.mapToScene(self._canvas.viewport().rect().center())
@@ -2673,6 +3147,8 @@ class PaintBoothDesigner(QDialog):
             "cylinders":    [{"label": c.label, "x": c.pos().x(), "y": c.pos().y()}
                              for c in self._scene.all_cylinders()],
             "pipes":        [self._scene.pipe_to_dict(p) for p in self._scene.all_pipes()],
+            "devices":      [d.to_dict() for d in self._scene.all_devices()],
+            "texts":        [t.to_dict() for t in self._scene.all_texts()],
         }
         try:
             with open(self._save_path, "w", encoding="utf-8") as f:
@@ -2718,6 +3194,8 @@ class PaintBoothDesigner(QDialog):
         self._scene.clear_links()
         self._scene.clear_cylinders()
         self._scene.clear_pipes()
+        self._scene.clear_devices()
+        self._scene.clear_texts()
         ZoneData._id_counter = 0
 
         # Reload zones (no auto-spawn — nozzles loaded separately)
@@ -2762,7 +3240,17 @@ class PaintBoothDesigner(QDialog):
             self._scene.add_pipe(QPointF(pd["x1"], pd["y1"]), QPointF(pd["x2"], pd["y2"]),
                                  color=pd.get("color", PIPE_COL.name()), width=pd.get("width", PIPE_W),
                                  curved=pd.get("curved", False),
-                                 ctrl=QPointF(pd.get("ctrl_x", 0.0), pd.get("ctrl_y", 0.0)))
+                                 ctrl=QPointF(pd.get("ctrl_x", 0.0), pd.get("ctrl_y", 0.0)),
+                                 kind=pd.get("kind", "pipe"))
+        for dd in data.get("devices", []):
+            self._scene.add_device(dd.get("kind", "pull"), dd.get("x", 0.0), dd.get("y", 0.0), dd.get("label"))
+        for td in data.get("texts", []):
+            self._scene.add_text(td.get("text", ""), td.get("x", 0.0), td.get("y", 0.0),
+                                 td.get("size", 9), td.get("bold", False))
+        # Older saves: pull stacked nozzles apart, and count nozzles sitting in a
+        # zone as part of that zone.
+        self._scene.destack_nozzles()
+        self._scene.adopt_free_nozzles()
 
         # Restore coverage toggle
         cov = data.get("coverage_on", True)
@@ -2780,6 +3268,7 @@ class PaintBoothDesigner(QDialog):
         dlg = PaintBoothProjectInfoDialog(self._project_meta, parent=self)
         if dlg.exec_() == QDialog.Accepted:
             self._project_meta = dlg.values()
+            self._refresh_bom()     # shutdown list adds gas valve / bell to the BOM
 
     def _show_help(self):
         from help_system import HelpDialog, PAINT_BOOTH_MANUAL
@@ -2851,6 +3340,36 @@ class PaintBoothDesigner(QDialog):
         DRAW_W = DX2 - DX1; DRAW_H = DY2 - DY1
         SX = W - SIDEBAR_W + 6
 
+        is_mix = "mixing" in booth_tp.lower()
+        sys_title = (meta.get("drawing_title") or "").strip() or (
+            "Paint Mixing Room Suppression System" if is_mix else "Paint Booth Suppression System")
+        spec_head = "MIXING ROOM SPECIFICATIONS" if is_mix else "BOOTH SPECIFICATIONS"
+
+        # Notes band along the bottom of the drawing: shutdowns + system notes
+        shutdowns = list(meta.get("shutdowns", []))
+        devs = self._scene.device_counts()
+        n_links = len(self._scene.all_links())
+        n_pull = max(self.sp_pull.value(), devs.get("pull", 0))
+        sys_notes = []
+        if meta.get("seq_op", True) and zones:
+            sys_notes.append(
+                "SEQUENCE OF OPERATION: The system releases automatically when a fusible link in the "
+                + (f"detection line ({n_links} link{'s' if n_links != 1 else ''}) separates, or manually " if n_links
+                   else "detection line separates, or manually ") +
+                f"from the remote pull station ({n_pull}). Either one trips the Universal Control Head (UCH), "
+                "which releases its nitrogen cartridge through the actuation tubing to the System Valve "
+                f"Actuator on each cylinder ({cyl_text}), discharging agent through the piping to all nozzles. "
+                "Microswitches at the UCH operate the shutdowns listed"
+                + (" and sound the alarm bell." if devs.get("bell") or "bell" in " ".join(shutdowns).lower() else "."))
+        if (meta.get("interconnect") or "").strip():
+            sys_notes.append("INTERCONNECTION: " + meta["interconnect"].strip())
+        if notes:
+            sys_notes.append(notes)
+        band_h = 0
+        if shutdowns or sys_notes:
+            band_h = 124
+            DRAW_H = DRAW_H - band_h - 4
+
         tmp_files = []
 
         try:
@@ -2896,16 +3415,45 @@ class PaintBoothDesigner(QDialog):
 
             pg = doc.new_page(width=W, height=H)
             self._pdf_header(pg, W, H, HEADER_H, BORDER, SIDEBAR_W,
-                             customer, location, "Paint Booth Suppression System", red, dark)
-            pg.draw_rect(fitz.Rect(DX1, DY1, DX2, DY2), color=dark, width=1.2)
-            pg.insert_image(fitz.Rect(DX1, DY1, DX2, DY2), filename=tmp1)
+                             customer, location, sys_title, red, dark)
+            pg.insert_image(fitz.Rect(DX1, DY1, DX2, DY1 + DRAW_H), filename=tmp1)
+            pg.draw_rect(fitz.Rect(DX1, DY1, DX2, DY2), color=dark, width=1.2)   # border on top of the image
+            if band_h:
+                by = DY2 - band_h
+                pg.draw_line((DX1, by), (DX2, by), color=dark, width=0.8)
+                split = DX1 + (DX2 - DX1) * 0.38
+                pg.draw_line((split, by), (split, DY2), color=(0.7, 0.7, 0.7), width=0.5)
+
+                def _box(rect, title, body):
+                    # Base-14 Helvetica has no em/en dash or curly quotes (they print as "?")
+                    for a_, b_ in (("—", "-"), ("–", "-"), ("’", "'"), ("“", '"'), ("”", '"'), ("₂", "2")):
+                        body = body.replace(a_, b_); title = title.replace(a_, b_)
+                    pg.insert_text((rect.x0, rect.y0 + 8), title, fontsize=7.5, color=red, fontname="hebo")
+                    tr = fitz.Rect(rect.x0, rect.y0 + 12, rect.x1, rect.y1)
+                    for fs in (7, 6.5, 6, 5.5, 5, 4.5):
+                        probe = fitz.open(); pp = probe.new_page(width=W, height=H)
+                        fits = pp.insert_textbox(tr, body, fontsize=fs, fontname="helv") >= 0
+                        probe.close()
+                        if fits or fs == 4.5:
+                            pg.insert_textbox(tr, body, fontsize=fs, fontname="helv", color=dark)
+                            break
+
+                left = fitz.Rect(DX1 + 6, by + 4, split - 6, DY2 - 4)
+                right = fitz.Rect(split + 6, by + 4, DX2 - 6, DY2 - 4)
+                if shutdowns:
+                    _box(left, "SYSTEM SHUTDOWNS / INTERLOCKS (on discharge)",
+                         "\n".join(f"- {x}" for x in shutdowns))
+                else:
+                    _box(left, "SYSTEM SHUTDOWNS / INTERLOCKS", "None listed - set in Project Info.")
+                if sys_notes:
+                    _box(right, "SYSTEM NOTES", "\n\n".join(sys_notes))
             self._pdf_footer(pg, W, H, BORDER, FOOTER_H, SIDEBAR_W,
                              customer, location, 1, 2, rev, red, dark)
             self._pdf_rev_stamp(pg, W, HEADER_H, SIDEBAR_W, BORDER, rev, rev_d, red)
 
             # ── Sidebar page 1: booth specs + zones ──
             sy = DY1 + 4
-            pg.insert_text((SX, sy + 10), "BOOTH SPECIFICATIONS",
+            pg.insert_text((SX, sy + 10), spec_head,
                            fontsize=9, color=red, fontname="helv"); sy += 22
             pg.draw_line((SX, sy), (W - BORDER, sy), color=dark, width=0.5); sy += 8
 
@@ -2922,6 +3470,37 @@ class PaintBoothDesigner(QDialog):
                 pg.insert_text((SX + 60, sy), value,
                                fontsize=7, color=dark, fontname="helv")
                 sy += 11
+
+            # Nozzle limits per cylinder (DIOM §4-5.2)
+            lim_rows, cap_total, n_total = self._bom.cylinder_limits()
+            if lim_rows:
+                sy += 4
+                pg.draw_line((SX, sy), (W - BORDER, sy), color=dark, width=0.5); sy += 8
+                pg.insert_text((SX, sy), "NOZZLE LIMITS PER CYLINDER", fontsize=8, color=dark, fontname="helv"); sy += 11
+                for m, q, mx in lim_rows:
+                    pg.insert_text((SX, sy), f"{m}: max {mx} nozzles per cylinder  x{q} = {mx * q}",
+                                   fontsize=6.5, color=dark, fontname="helv"); sy += 9
+                ok = n_total <= cap_total
+                pg.insert_text((SX, sy), f"Design: {n_total} nozzles of {cap_total} allowed  "
+                                         f"{'OK' if ok else '- OVER LIMIT'}",
+                               fontsize=6.5, color=(0.1, 0.45, 0.2) if ok else red, fontname="hebo"); sy += 10
+
+            # Line legend (only the kinds drawn)
+            kinds = self._scene.line_kinds_used()
+            if kinds:
+                sy += 4
+                pg.draw_line((SX, sy), (W - BORDER, sy), color=dark, width=0.5); sy += 8
+                pg.insert_text((SX, sy), "LEGEND", fontsize=8, color=dark, fontname="helv"); sy += 10
+                for k in kinds:
+                    _m, legend, colhex, kw, dash = LINE_KINDS[k]
+                    if k == "pipe":
+                        pc = next((p_._color for p_ in self._scene.all_pipes() if getattr(p_, "kind", "pipe") == "pipe"), PIPE_COL)
+                        colhex = pc.name()
+                    c = QColor(colhex)
+                    rgb = (c.redF(), c.greenF(), c.blueF())
+                    dashes = f"[{' '.join(str(d * 1.2) for d in dash)}] 0" if dash else None
+                    pg.draw_line((SX, sy - 2.5), (SX + 24, sy - 2.5), color=rgb, width=1.6, dashes=dashes)
+                    pg.insert_text((SX + 30, sy), legend, fontsize=6.5, color=dark, fontname="helv"); sy += 9
 
             if zones:
                 sy += 6
@@ -2961,8 +3540,8 @@ class PaintBoothDesigner(QDialog):
                 except Exception:
                     pass
 
-            # notes
-            if notes and sy < H - FOOTER_H - 40:
+            # notes (now printed in the drawing's notes band)
+            if False and notes and sy < H - FOOTER_H - 40:
                 sy += 4
                 pg.draw_line((SX, sy), (W - BORDER, sy), color=dark, width=0.5); sy += 8
                 pg.insert_text((SX, sy), "NOTES", fontsize=8, color=dark, fontname="helv"); sy += 11
@@ -3063,9 +3642,9 @@ class PaintBoothDesigner(QDialog):
 
             sy2 += 8
             pg2.draw_line((SX, sy2), (W - BORDER, sy2), color=dark, width=0.5); sy2 += 8
-            disclaimer = ("All quantities must be verified by a "
-                          "qualified installer against current DIOM "
-                          "and local AHJ requirements.")
+            disclaimer = ("AS-BUILT record: system installed by a "
+                          "qualified installer in accordance with the "
+                          "current DIOM and local AHJ requirements.")
             words2 = disclaimer.split(); line2 = ""
             for w in words2:
                 if len(line2) + len(w) + 1 > 34:
