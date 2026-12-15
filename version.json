@@ -1,5 +1,5 @@
 {
-  "version": "1.7.6",
-  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.6/DFP_TakeoffPro_Setup_1.7.6.exe",
-  "notes": "One-Line Diagram: screw terminals. End a wire on a screw terminal (right-click the line, or + Screw Terminal), label it (e.g. 1, TB1-3, ALM+), and terminals snap into line with each other. Wires follow when you move them; terminals print on the PDF."
+  "version": "1.7.7",
+  "download_url": "https://github.com/KGBAhart1/DFPTakeoff/releases/download/1.7.7/DFP_TakeoffPro_Setup_1.7.7.exe",
+  "notes": "Paint Booth Designer (engineer review): nozzle and cylinder counts now match the drawing; stacked nozzles separated; readable cylinder labels. New device symbols (pull station, microswitch, bell, gas valve, extinguisher, UCH), text, and line types (detection, actuation, shutdown cable, interconnection). BOM adds pipe and fittings, pulleys, gas valve and bell. PDF shows nozzle limits per cylinder, a legend, and a shutdowns / sequence-of-operation notes band. New Paint Mixing Room type. One-Line: drag contact and terminal labels."
 }
